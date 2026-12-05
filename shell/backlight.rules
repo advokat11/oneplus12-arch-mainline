@@ -1,0 +1,2 @@
+# let the video group set the panel brightness (glass-shell writes sysfs directly)
+ACTION=="add", SUBSYSTEM=="backlight", RUN+="/usr/bin/chgrp video /sys/class/backlight/%k/brightness", RUN+="/usr/bin/chmod g+w /sys/class/backlight/%k/brightness"

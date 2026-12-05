@@ -20,7 +20,7 @@ Goal: an Omarchy-like Hyprland desktop on the phone.
 | Display (msm DRM, DSC command mode panel through Pixelworks Iris 7 in analog bypass) | works, 1440x3168 @ 120 Hz |
 | GPU (Adreno 750) | works (mesa freedreno, Hyprland renders on it) |
 | Touch (Synaptics S3910, SPI) | works (new `synaptics_tcm_spi` driver, TouchComm v1) |
-| Phone shell (`shell/`, Rust + GTK4 on Hyprland 0.57) | works (cover, home, dock, control center, switcher, power menu) |
+| Phone shell (`shell/`, Rust + GTK4 on Hyprland 0.57) | works (cover, home, dock, control center, switcher, power menu, settings) |
 | Bluetooth (WCN7850 UART) | not yet (no reply from the chip) |
 | Audio, keys (gpio-keys EPERM), cameras, modem, sensors | not yet |
 
@@ -85,6 +85,15 @@ to frosted. Blur is real: GTK 4.24 `backdrop-filter` hands Hyprland the blur
 regions through ext-background-effect. The cover screen is not a lock: it has
 no authentication.
 
+Sheets (cover, control center, switcher, power menu, settings) are positioned
+per frame from the GTK frame clock; the control center follows the finger
+when the status bar is pulled down and closes with a flick up. The dock holds
+GNOME Calls, Chatty, the shell's own settings page and foot; Calls and Chatty
+have nothing to talk to until the modem is brought up. Brightness is written
+to sysfs directly (`backlight.rules` gives the video group access).
+Sheet animations currently reach only 15-35 fps under Hyprland and 25-90 fps
+under Smithay's anvil: see the gotcha about command-mode vblank events.
+
 The power key belongs to Hyprland: a tap shows the cover screen, holding it
 for 0.8 s opens the power menu (power off, reboot). `install.sh` makes logind
 ignore the key (by default it powers off on a tap) and adds a polkit rule so
@@ -112,6 +121,10 @@ Hyprland 0.57 uses a Lua config (`hyprland.lua`) and Lua dispatchers
   swaps in the rate block of `wqhd_sdc_120` (registers `0x60`, `0xb0`, `0xb8`,
   `0x85`, no `0x98`..`0x9b`) and doubles the mode clock; porches and DSI clock
   are the same for both timings.
+* Clients do not get 120 Hz frame pacing yet. anvil logs "display running
+  faster than expected, throttling vblanks": the msm command-mode path
+  delivers page-flip events off the 120 Hz cadence. Compositor-driven
+  animations (Hyprland's own) do reach ~116 fps.
 * The default `conservative` cpufreq governor ramps too slowly for the UI;
   `shell/cpufreq.conf` (tmpfiles.d) switches all clusters to `schedutil`.
 * Iris 7: its reset (GPIO 97), power and wakeup lines are left untouched so it

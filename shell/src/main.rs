@@ -1,12 +1,12 @@
 //! glass-shell: a phone shell for Hyprland in a translucent "glass" style.
 //!
 //! Every piece is a layer-shell surface: wallpaper (background), home screen
-//! (bottom), status bar and home bar (top/overlay), and three sheets that
-//! slide in on the overlay layer: cover screen, control center, app switcher,
-//! power menu.
+//! (bottom), status bar and home bar (top/overlay), and sheets that slide or
+//! fade in on the overlay layer: cover screen, control center, app switcher,
+//! power menu, settings.
 //! The blur behind the glass comes from Hyprland layer rules (see hyprland.conf).
 //!
-//! `glass-shell [cover|home|control|switcher|power]` talks to the running instance.
+//! `glass-shell [cover|home|control|switcher|power|settings]` talks to the running instance.
 
 use gtk::{gio, glib, pango, prelude::*};
 use gtk4 as gtk;
@@ -23,11 +23,13 @@ const CSS: &str = include_str!("../style.css");
 const FULL: [Edge; 4] = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
 const PER_PAGE: usize = 24;
 const DOCK: [&str; 4] = [
+    "org.gnome.Calls.desktop",
+    "sm.puri.Chatty.desktop",
+    "glass-settings.desktop",
     "foot.desktop",
-    "firefox.desktop",
-    "org.gnome.Nautilus.desktop",
-    "org.gnome.Settings.desktop",
 ];
+/// the shell's own settings page, shown as a sheet instead of a separate app
+const SETTINGS_APP: &str = "glass-settings.desktop";
 /// workspace that is kept empty so the home screen shows through
 const HOME_WS: u32 = 1;
 const MONITOR: &str = "DSI-1";
@@ -37,8 +39,10 @@ struct Ui {
     control: Sheet,
     switcher: Sheet,
     power: Sheet,
+    settings: Sheet,
     cards: gtk::Box,
     refresh_control: Box<dyn Fn()>,
+    refresh_settings: Box<dyn Fn()>,
 }
 
 thread_local! {
@@ -71,7 +75,7 @@ fn main() -> glib::ExitCode {
         match cl.arguments().get(1).and_then(|a| a.to_str()) {
             // the power key sends "cover" on release, also after a long press opened the menu
             Some("cover") => with_ui(|u| {
-                if !u.power.win.is_visible() {
+                if !u.power.is_open() {
                     u.cover.show()
                 }
             }),
@@ -79,6 +83,7 @@ fn main() -> glib::ExitCode {
             Some("control") => open_control(),
             Some("switcher") => open_switcher(),
             Some("power") => with_ui(|u| u.power.show()),
+            Some("settings") => open_settings(),
             _ => {}
         }
         glib::ExitCode::SUCCESS
@@ -107,9 +112,9 @@ fn build(app: &gtk::Application) {
     home(app, &apps()).present();
 
     let (cover_view, cover_tick) = cover();
-    let cover = Sheet::new(app, "glass-cover", gtk::RevealerTransitionType::SlideDown, &cover_view, false, true);
+    let cover = Sheet::new(app, "glass-cover", Motion::Slide, &cover_view, false, true);
     let (panel, refresh_control) = control_panel(&glass, t);
-    let control = Sheet::new(app, "glass-control", gtk::RevealerTransitionType::SlideDown, &panel, true, true);
+    let control = Sheet::new(app, "glass-control", Motion::Slide, &panel, true, true);
     let cards = boxed(gtk::Orientation::Horizontal, 18, &["cards"]);
     cards.set_halign(gtk::Align::Center);
     let scroll = gtk::ScrolledWindow::builder()
@@ -117,11 +122,13 @@ fn build(app: &gtk::Application) {
         .vscrollbar_policy(gtk::PolicyType::Never)
         .valign(gtk::Align::Center)
         .build();
-    let switcher = Sheet::new(app, "glass-switcher", gtk::RevealerTransitionType::Crossfade, &scroll, true, false);
-    let power = Sheet::new(app, "glass-power", gtk::RevealerTransitionType::Crossfade, &power_menu(), true, false);
+    let switcher = Sheet::new(app, "glass-switcher", Motion::Fade, &scroll, true, false);
+    let power = Sheet::new(app, "glass-power", Motion::Fade, &power_menu(), true, false);
+    let (page, refresh_settings) = settings_page();
+    let settings = Sheet::new(app, "glass-settings", Motion::Fade, &page, false, false);
 
     UI.with(|c| {
-        let _ = c.set(Ui { cover, control, switcher, power, cards, refresh_control });
+        let _ = c.set(Ui { cover, control, switcher, power, settings, cards, refresh_control, refresh_settings });
     });
 
     let tick = move || {
@@ -162,75 +169,226 @@ fn label(text: &str, css: &str) -> gtk::Label {
     gtk::Label::builder().label(text).css_classes([css]).build()
 }
 
-/// An overlay surface whose content slides in and out.
-#[derive(Clone)]
-struct Sheet {
-    win: gtk::ApplicationWindow,
-    rev: gtk::Revealer,
+#[derive(Clone, Copy, PartialEq)]
+enum Motion {
+    /// slides down from the top edge
+    Slide,
+    Fade,
 }
+
+/// An overlay surface whose content slides or fades in and out.
+///
+/// The position is set per frame from the frame clock, so animations run at
+/// the panel rate (120 Hz) and a drag can move the sheet with the finger.
+/// Moving the content only changes its allocation offset, not its size, so
+/// GTK redraws it without a new layout.
+#[derive(Clone)]
+struct Sheet(Rc<SheetInner>);
+
+struct SheetInner {
+    win: gtk::ApplicationWindow,
+    root: gtk::Overlay,
+    back: gtk::Box,
+    content: gtk::Widget,
+    motion: Motion,
+    /// 0 = hidden, 1 = shown
+    p: Cell<f64>,
+    /// running animation: from, to, start time (µs, frame clock; 0 = not started)
+    anim: Cell<(f64, f64, i64)>,
+    tick: std::cell::RefCell<Option<gtk::TickCallbackId>>,
+}
+
+/// velocity (px/s) beyond which a released drag counts as a flick
+const FLICK: f64 = 600.0;
 
 impl Sheet {
     fn new(
         app: &gtk::Application,
         ns: &str,
-        transition: gtk::RevealerTransitionType,
+        motion: Motion,
         content: &impl IsA<gtk::Widget>,
         dim: bool,
         swipe_up_closes: bool,
     ) -> Self {
         let win = surface(app, ns, Layer::Overlay, &FULL);
         win.set_exclusive_zone(-1);
-        let rev = gtk::Revealer::builder()
-            .transition_type(transition)
-            .transition_duration(300)
-            .child(content)
-            .build();
         let root = gtk::Overlay::new();
         let back = gtk::Box::new(gtk::Orientation::Vertical, 0);
         if dim {
             back.add_css_class("dim");
         }
         root.set_child(Some(&back));
-        root.add_overlay(&rev);
+        root.add_overlay(content);
         win.set_child(Some(&root));
-        let sheet = Sheet { win, rev };
+        let sheet = Sheet(Rc::new(SheetInner {
+            win,
+            root: root.clone(),
+            back,
+            content: content.clone().upcast(),
+            motion,
+            p: Cell::new(0.0),
+            anim: Cell::new((0.0, 0.0, 0)),
+            tick: Default::default(),
+        }));
 
-        let w = sheet.win.clone();
-        sheet.rev.connect_child_revealed_notify(move |r| {
-            if !r.is_child_revealed() {
-                w.set_visible(false);
-            }
-        });
+        if motion == Motion::Slide {
+            let s = sheet.clone();
+            root.connect_get_child_position(move |ov, child| {
+                if *child != s.0.content {
+                    return None;
+                }
+                let y = -((1.0 - s.0.p.get()) * s.travel()).round() as i32;
+                Some(gtk::gdk::Rectangle::new(0, y, ov.width(), ov.height()))
+            });
+        }
         if dim {
             // a tap outside the content closes the sheet
             let click = gtk::GestureClick::new();
-            let (s, content) = (sheet.clone(), content.clone().upcast::<gtk::Widget>());
+            let s = sheet.clone();
             click.connect_released(move |g, _, x, y| {
+                let content = &s.0.content;
                 let hit = g.widget().and_then(|r| r.pick(x, y, gtk::PickFlags::DEFAULT));
-                if !hit.is_some_and(|w| w == content || w.is_ancestor(&content)) {
+                if !hit.is_some_and(|w| w == *content || w.is_ancestor(content)) {
                     s.hide();
                 }
             });
             root.add_controller(click);
         }
         if swipe_up_closes {
+            // the sheet follows the finger up and closes or springs back on release
             let drag = gtk::GestureDrag::new();
+            let track = Rc::new(Tracker::default());
+            let t = track.clone();
+            drag.connect_drag_begin(move |_, _, _| t.reset());
+            let (s, t) = (sheet.clone(), track.clone());
+            drag.connect_drag_update(move |_, _, dy| {
+                t.add(dy);
+                if dy < 0.0 {
+                    s.drag_to(1.0 + dy / s.travel());
+                }
+            });
             let s = sheet.clone();
-            drag.connect_drag_end(move |_, dx, dy| {
-                if dy < -60.0 && dy.abs() > dx.abs() {
+            drag.connect_drag_end(move |_, _, dy| {
+                if dy >= 0.0 {
+                    return;
+                }
+                let v = track.velocity();
+                if v < -FLICK || (v < FLICK && s.0.p.get() < 0.6) {
                     s.hide();
+                } else {
+                    s.show();
                 }
             });
             root.add_controller(drag);
         }
         sheet
     }
+
+    /// distance the content moves between hidden and shown
+    fn travel(&self) -> f64 {
+        let (root, c) = (&self.0.root, &self.0.content);
+        let h = root.height().max(1) as f64;
+        if c.compute_expand(gtk::Orientation::Vertical) {
+            return h;
+        }
+        let (_, nat, _, _) = c.measure(gtk::Orientation::Vertical, root.width());
+        (nat as f64).clamp(1.0, h)
+    }
+
+    fn set_p(&self, p: f64) {
+        let i = &self.0;
+        i.p.set(p);
+        i.back.set_opacity(p);
+        match i.motion {
+            Motion::Slide => i.root.queue_allocate(),
+            Motion::Fade => i.content.set_opacity(p),
+        }
+    }
+
+    fn stop(&self) {
+        if let Some(id) = self.0.tick.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    /// put the sheet where the finger is (0..1), without animation
+    fn drag_to(&self, p: f64) {
+        self.stop();
+        self.0.win.set_visible(true);
+        self.set_p(p.clamp(0.0, 1.0));
+    }
+
+    fn animate_to(&self, to: f64) {
+        self.stop();
+        let i = &self.0;
+        if to > 0.0 {
+            i.win.set_visible(true);
+        }
+        i.anim.set((i.p.get(), to, 0));
+        let s = self.clone();
+        let fps = std::env::var_os("GLASS_FPS").is_some();
+        let frames = Cell::new(0u32);
+        let id = i.root.add_tick_callback(move |_, clock| {
+            let now = clock.frame_time();
+            let (from, to, mut t0) = s.0.anim.get();
+            if t0 == 0 {
+                t0 = now;
+                s.0.anim.set((from, to, t0));
+            }
+            frames.set(frames.get() + 1);
+            // 300 ms for a full open, less for the rest of a dragged one
+            let dur = (300_000.0 * (to - from).abs()).max(120_000.0);
+            let x = ((now - t0) as f64 / dur).min(1.0);
+            let ease = 1.0 - (1.0 - x).powi(3);
+            s.set_p(from + (to - from) * ease);
+            if x < 1.0 {
+                return glib::ControlFlow::Continue;
+            }
+            if fps {
+                let secs = (now - t0) as f64 / 1e6;
+                eprintln!("sheet animation: {} frames in {secs:.3} s = {:.0} fps", frames.get(), frames.get() as f64 / secs.max(1e-3));
+            }
+            if to == 0.0 {
+                s.0.win.set_visible(false);
+            }
+            s.0.tick.borrow_mut().take();
+            glib::ControlFlow::Break
+        });
+        *i.tick.borrow_mut() = Some(id);
+    }
+
     fn show(&self) {
-        self.win.set_visible(true);
-        self.rev.set_reveal_child(true);
+        self.animate_to(1.0);
     }
     fn hide(&self) {
-        self.rev.set_reveal_child(false);
+        if self.0.win.is_visible() {
+            self.animate_to(0.0);
+        }
+    }
+    fn is_open(&self) -> bool {
+        self.0.win.is_visible()
+    }
+}
+
+/// finger speed along one axis from the last drag updates
+#[derive(Default)]
+struct Tracker(Cell<[(f64, i64); 2]>);
+
+impl Tracker {
+    fn reset(&self) {
+        self.0.set(Default::default());
+    }
+    fn add(&self, pos: f64) {
+        let [_, last] = self.0.get();
+        self.0.set([last, (pos, glib::monotonic_time())]);
+    }
+    /// px per second
+    fn velocity(&self) -> f64 {
+        let [(p0, t0), (p1, t1)] = self.0.get();
+        if t0 == 0 || t1 <= t0 {
+            return 0.0;
+        }
+        (p1 - p0) / ((t1 - t0) as f64 / 1e6)
     }
 }
 
@@ -279,11 +437,26 @@ fn rfkill_blocked(kind: &str) -> bool {
     !states.is_empty() && states.iter().all(|b| *b)
 }
 
+fn backlight() -> Option<PathBuf> {
+    Some(fs::read_dir("/sys/class/backlight").ok()?.flatten().next()?.path())
+}
+
 fn backlight_percent() -> Option<f64> {
-    let p = fs::read_dir("/sys/class/backlight").ok()?.flatten().next()?.path();
+    let p = backlight()?;
     let cur: f64 = read(p.join("brightness")).parse().ok()?;
     let max: f64 = read(p.join("max_brightness")).parse().ok()?;
     Some(cur * 100.0 / max)
+}
+
+/// written straight to sysfs (group video, see backlight.rules): spawning
+/// brightnessctl for every slider step stalled the UI thread
+fn set_backlight(pct: f64) {
+    let Some(p) = backlight() else { return };
+    let max: f64 = read(p.join("max_brightness")).parse().unwrap_or(0.0);
+    let v = (pct * max / 100.0).round().max(1.0);
+    if let Err(e) = fs::write(p.join("brightness"), format!("{v}")) {
+        eprintln!("backlight: {e}");
+    }
 }
 
 fn glass_path() -> PathBuf {
@@ -311,6 +484,9 @@ fn apps() -> Vec<gio::AppInfo> {
 }
 
 fn launch(a: &gio::AppInfo) {
+    if a.id().as_deref() == Some(SETTINGS_APP) {
+        return open_settings();
+    }
     // every app gets its own workspace; HOME_WS stays empty for the home screen
     dsp(r#"hl.dsp.focus({ workspace = "emptyn" })"#);
     if let Err(e) = a.launch(&[], None::<&gio::AppLaunchContext>) {
@@ -459,12 +635,35 @@ fn status_bar(app: &gtk::Application) -> (gtk::ApplicationWindow, impl Fn()) {
     let cb = gtk::CenterBox::builder().start_widget(&time).end_widget(&end).css_classes(["bar"]).build();
     w.set_child(Some(&cb));
 
-    // pull down (or tap) the bar for the control center
+    // pull the bar down: the control center follows the finger; or tap it
     let drag = gtk::GestureDrag::new();
-    drag.connect_drag_end(|_, _, dy| {
-        if dy > 20.0 {
-            open_control();
+    let track = Rc::new(Tracker::default());
+    let t = track.clone();
+    drag.connect_drag_begin(move |_, _, _| t.reset());
+    let t = track.clone();
+    drag.connect_drag_update(move |_, _, dy| {
+        t.add(dy);
+        with_ui(|u| {
+            if dy > 0.0 {
+                if !u.control.is_open() {
+                    (u.refresh_control)();
+                }
+                u.control.drag_to(dy / u.control.travel());
+            }
+        });
+    });
+    drag.connect_drag_end(move |_, _, dy| {
+        if dy <= 0.0 {
+            return;
         }
+        let v = track.velocity();
+        with_ui(|u| {
+            if v > FLICK || (v > -FLICK && u.control.0.p.get() > 0.35) {
+                u.control.show();
+            } else {
+                u.control.hide();
+            }
+        });
     });
     cb.add_controller(drag);
     let click = gtk::GestureClick::new();
@@ -537,6 +736,7 @@ fn go_home() {
         u.control.hide();
         u.switcher.hide();
         u.power.hide();
+        u.settings.hide();
     });
     dsp(&format!("hl.dsp.focus({{ workspace = {HOME_WS} }})"));
 }
@@ -601,6 +801,185 @@ fn power_menu() -> gtk::Box {
         v.append(&b);
     }
     v
+}
+
+// ---------------------------------------------------------------- settings
+
+fn open_settings() {
+    with_ui(|u| {
+        (u.refresh_settings)();
+        u.control.hide();
+        u.settings.show();
+    });
+}
+
+/// a titled glass group of rows
+fn group(title: &str, rows: &[gtk::Widget]) -> gtk::Box {
+    let v = boxed(gtk::Orientation::Vertical, 6, &[]);
+    let t = label(title, "group-title");
+    t.set_halign(gtk::Align::Start);
+    v.append(&t);
+    let g = boxed(gtk::Orientation::Vertical, 0, &["glass", "group"]);
+    for (i, r) in rows.iter().enumerate() {
+        if i > 0 {
+            g.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        }
+        g.append(r);
+    }
+    v.append(&g);
+    v
+}
+
+fn row(name: &str, end: &impl IsA<gtk::Widget>) -> gtk::Widget {
+    let r = boxed(gtk::Orientation::Horizontal, 12, &["row"]);
+    let l = label(name, "row-name");
+    l.set_hexpand(true);
+    l.set_halign(gtk::Align::Start);
+    r.append(&l);
+    end.set_valign(gtk::Align::Center);
+    r.append(end);
+    r.upcast()
+}
+
+fn value() -> gtk::Label {
+    let l = label("", "row-value");
+    l.set_ellipsize(pango::EllipsizeMode::End);
+    l.set_max_width_chars(22);
+    l
+}
+
+fn switch(on_change: impl Fn(bool) + 'static, quiet: Rc<Cell<bool>>) -> gtk::Switch {
+    let s = gtk::Switch::new();
+    s.connect_active_notify(move |s| {
+        if !quiet.get() {
+            on_change(s.is_active());
+        }
+    });
+    s
+}
+
+/// network iwd is connected to, if any
+fn wifi_network() -> Option<String> {
+    let out = Command::new("iwctl").args(["station", "wlan0", "show"]).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().find(|l| l.contains("Connected network"))?;
+    // iwctl colours its output: drop escape sequences, then the label
+    let mut clean = String::new();
+    let mut esc = false;
+    for c in line.chars() {
+        match (esc, c) {
+            (false, '\u{1b}') => esc = true,
+            (true, 'm') => esc = false,
+            (false, c) => clean.push(c),
+            _ => {}
+        }
+    }
+    Some(clean.replace("Connected network", "").trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn settings_page() -> (gtk::Box, Box<dyn Fn()>) {
+    let quiet = Rc::new(Cell::new(false));
+
+    let bright = gtk::Scale::with_range(gtk::Orientation::Horizontal, 1.0, 100.0, 1.0);
+    bright.set_hexpand(true);
+    bright.set_draw_value(false);
+    let q = quiet.clone();
+    bright.connect_value_changed(move |s| {
+        if !q.get() {
+            set_backlight(s.value());
+        }
+    });
+    let bright_row = boxed(gtk::Orientation::Horizontal, 12, &["row"]);
+    bright_row.append(&gtk::Image::from_icon_name("display-brightness-symbolic"));
+    bright_row.append(&bright);
+
+    let wifi = switch(|on| run("rfkill", &[if on { "unblock" } else { "block" }, "wlan"]), quiet.clone());
+    let net = value();
+    let bt = switch(|on| run("rfkill", &[if on { "unblock" } else { "block" }, "bluetooth"]), quiet.clone());
+    let plane = switch(|on| run("rfkill", &[if on { "block" } else { "unblock" }, "all"]), quiet.clone());
+    let sound = value();
+    let charge = value();
+    let state = value();
+    let (model, os, kernel, mem, disk) = (value(), value(), value(), value(), value());
+
+    let list = boxed(gtk::Orientation::Vertical, 22, &["settings-list"]);
+    list.append(&group("Экран", &[bright_row.upcast()]));
+    list.append(&group(
+        "Сеть",
+        &[row("Wi-Fi", &wifi), row("Подключено к", &net), row("Bluetooth", &bt), row("Авиарежим", &plane)],
+    ));
+    list.append(&group("Звук", &[row("Звуковая карта", &sound)]));
+    list.append(&group("Аккумулятор", &[row("Заряд", &charge), row("Состояние", &state)]));
+    list.append(&group(
+        "Об устройстве",
+        &[row("Модель", &model), row("Система", &os), row("Ядро", &kernel), row("Память", &mem), row("Хранилище", &disk)],
+    ));
+    let scroll = gtk::ScrolledWindow::builder()
+        .child(&list)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .build();
+
+    let title = label("Настройки", "settings-title");
+    title.set_hexpand(true);
+    title.set_halign(gtk::Align::Start);
+    let done = gtk::Button::builder().label("Готово").css_classes(["flat", "done"]).build();
+    done.connect_clicked(|_| with_ui(|u| u.settings.hide()));
+    let head = boxed(gtk::Orientation::Horizontal, 0, &["settings-head"]);
+    head.append(&title);
+    head.append(&done);
+
+    let page = boxed(gtk::Orientation::Vertical, 0, &["wallpaper", "settings"]);
+    page.set_vexpand(true);
+    page.append(&head);
+    page.append(&scroll);
+
+    let refresh = move || {
+        quiet.set(true);
+        if let Some(b) = backlight_percent() {
+            bright.set_value(b);
+        }
+        wifi.set_active(!rfkill_blocked("wlan"));
+        bt.set_active(!rfkill_blocked("bluetooth"));
+        plane.set_active(rfkill_blocked("all"));
+        net.set_label(&wifi_network().unwrap_or_else(|| "—".into()));
+        let cards = read("/proc/asound/cards");
+        sound.set_label(if cards.is_empty() || cards.contains("no soundcards") {
+            "нет драйвера"
+        } else {
+            "есть"
+        });
+        match battery() {
+            Some((cap, charging)) => {
+                charge.set_label(&format!("{cap}%"));
+                state.set_label(if charging { "Заряжается" } else { "От батареи" });
+            }
+            None => charge.set_label("—"),
+        }
+        model.set_label(read("/sys/firmware/devicetree/base/model").trim_end_matches('\0'));
+        let pretty = read("/etc/os-release")
+            .lines()
+            .find_map(|l| l.strip_prefix("PRETTY_NAME=").map(|v| v.trim_matches('"').to_string()))
+            .unwrap_or_default();
+        os.set_label(&pretty);
+        kernel.set_label(&read("/proc/sys/kernel/osrelease"));
+        let kb: f64 = read("/proc/meminfo")
+            .lines()
+            .find_map(|l| l.strip_prefix("MemTotal:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+            .unwrap_or(0.0);
+        mem.set_label(&format!("{:.0} ГБ", kb / 1024.0 / 1024.0));
+        // "avail size" of the root filesystem
+        let df = Command::new("df").args(["-h", "--output=avail,size", "/"]).output();
+        let df = df.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let parts: Vec<&str> = df.lines().nth(1).unwrap_or_default().split_whitespace().collect();
+        disk.set_label(&match parts[..] {
+            [avail, size] => format!("свободно {avail} из {size}"),
+            _ => "—".into(),
+        });
+        quiet.set(false);
+    };
+    (page, Box::new(refresh))
 }
 
 // ---------------------------------------------------------------- control center
@@ -699,7 +1078,7 @@ fn control_panel(glass: &gtk::CssProvider, glass_t: f64) -> (gtk::Grid, Box<dyn 
     let q = quiet.clone();
     bright.connect_value_changed(move |s| {
         if !q.get() {
-            run("brightnessctl", &["-q", "set", &format!("{}%", s.value().round())]);
+            set_backlight(s.value());
         }
     });
 

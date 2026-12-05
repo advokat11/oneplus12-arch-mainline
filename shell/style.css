@@ -99,3 +99,19 @@ button.power-item:active { background-color: alpha(white, 0.40); }
 .power-icon { min-width: 52px; min-height: 52px; border-radius: 26px; background: alpha(white, 0.92); }
 .power-icon image { color: #1c1c24; }
 .power-label { font-size: 18px; font-weight: 600; }
+
+/* ---- settings ---- */
+.settings { padding-top: 38px; }
+.settings-head { padding: 14px 22px 10px; }
+.settings-title { font-size: 32px; font-weight: 800; }
+button.done { font-size: 17px; font-weight: 600; color: #6fb1ff; }
+.settings-list { padding: 8px 16px 40px; }
+.group-title { font-size: 13px; font-weight: 600; color: alpha(white, 0.7); margin-left: 16px; }
+.group { border-radius: 22px; padding: 0 16px; }
+.group separator { background: alpha(white, 0.15); min-height: 1px; }
+.row { min-height: 52px; }
+.row-name { font-size: 16px; }
+.row-value { font-size: 16px; color: alpha(white, 0.7); }
+switch { background: alpha(white, 0.25); border: none; border-radius: 16px; }
+switch:checked { background: #34c759; }
+switch slider { background: white; border-radius: 14px; min-width: 26px; min-height: 26px; }

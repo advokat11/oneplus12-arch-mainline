@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+Name[ru]=Настройки
+Icon=preferences-system
+Exec=glass-shell settings
+Categories=Settings;
