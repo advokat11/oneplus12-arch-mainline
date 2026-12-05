@@ -61,6 +61,18 @@ sub1(r"\t\tgpiod_set_value_cansleep\(ctx->reset_gpio, 1\);\n\t\treturn ret;\n\t}
 sub1(r"(\tgpiod_set_value_cansleep\(ctx->reset_gpio, 1\);\n)(\n\treturn 0;\n}\n\nstatic const struct drm_display_mode)",
      r"\1\tregulator_bulk_disable(ARRAY_SIZE(" + P + r"_supplies), ctx->supplies);\n\2")
 
+# --- 120 Hz: the generator used the wqhd_sdc_60 timing; wqhd_sdc_120 differs
+# only in this rate block of the on-sequence (same porches and DSI clock) ---
+W = "\tmipi_dsi_dcs_write_seq_multi(&dsi_ctx, "
+sub1(re.escape(W + "0x60, 0x01);"), W + "0x60, 0x02);")
+sub1(re.escape(W + "0xb0,\n\t\t\t\t     0x01, 0x00, 0x80, 0x00, 0x00, 0x10);"),
+     W + "0xb0,\n\t\t\t\t     0x00, 0x00, 0x80, 0x00, 0x00, 0x10);")
+sub1(re.escape(W + "0xb6, 0x00);\n" + W + "0xb8, 0x00);"), W + "0xb6, 0x00);\n" + W + "0xb8, 0x03);")
+sub1(re.escape(W + "0x80, 0x40);\n" + W + "0x84, 0x01);"), W + "0x80, 0x40);\n" + W + "0x85, 0x00);")
+sub1(re.escape(W + "0x96, 0x0d);\n" + W + "0x98, 0x00);\n" + W + "0x99, 0xff);\n"
+               + W + "0x9a, 0xff);\n" + W + "0x9b, 0xff);\n"), W + "0x96, 0x0d);\n")
+sub1(r"\* 60 / 1000,", "* 120 / 1000,")
+
 # --- mode / backlight ---
 sub1(r"\.brightness = 4094,\n\t\t\.max_brightness = 4094,", ".brightness = 1433,\n\t\t.max_brightness = 3332,")
 

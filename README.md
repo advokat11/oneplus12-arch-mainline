@@ -17,7 +17,7 @@ Goal: an Omarchy-like Hyprland desktop on the phone.
 | ADSP / CDSP remoteprocs | works (started from rootfs by a systemd unit) |
 | Battery / charger reporting (pmic-glink battmgr) | works |
 | Wi-Fi (WCN7850, ath12k, iwd) | works (default Qualcomm MAC, no regdb yet) |
-| Display (msm DRM, DSC command mode panel through Pixelworks Iris 7 in analog bypass) | works, console on the panel |
+| Display (msm DRM, DSC command mode panel through Pixelworks Iris 7 in analog bypass) | works, 1440x3168 @ 120 Hz |
 | GPU (Adreno 750) | works (mesa freedreno, Hyprland renders on it) |
 | Touch (Synaptics S3910, SPI) | works (new `synaptics_tcm_spi` driver, TouchComm v1) |
 | Phone shell (`shell/`, Rust + GTK4 on Hyprland 0.57) | works (cover, home, dock, control center, switcher) |
@@ -102,6 +102,12 @@ Hyprland 0.57 uses a Lua config (`hyprland.lua`) and Lua dispatchers
   not the standard PPS command. The driver writes the PPS msm computed there,
   so encoder and decoder always agree (msm uses pre-SCR RC tables, the vendor
   PPS does not).
+* 120 Hz: lmdpdg generated the driver from the `wqhd_sdc_60` timing. `mkpanel.py`
+  swaps in the rate block of `wqhd_sdc_120` (registers `0x60`, `0xb0`, `0xb8`,
+  `0x85`, no `0x98`..`0x9b`) and doubles the mode clock; porches and DSI clock
+  are the same for both timings.
+* The default `conservative` cpufreq governor ramps too slowly for the UI;
+  `shell/cpufreq.conf` (tmpfiles.d) switches all clusters to `schedutil`.
 * Iris 7: its reset (GPIO 97), power and wakeup lines are left untouched so it
   stays in the analog bypass the bootloader set up.
 * WCN7850 needs `perst-gpios` (94) and the `RPMH_RF_CLK1` reference clock, both

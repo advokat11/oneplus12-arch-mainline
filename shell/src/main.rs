@@ -321,9 +321,15 @@ fn app_icon(gicon: Option<gio::Icon>, size: i32) -> gtk::Image {
 fn tile(app: &gio::AppInfo, with_label: bool) -> gtk::Button {
     let img = app_icon(app.icon(), 50);
     img.set_hexpand(true);
+    img.set_vexpand(true);
+    img.set_halign(gtk::Align::Center);
+    img.set_valign(gtk::Align::Center);
     let frame = boxed(gtk::Orientation::Vertical, 0, &["icon"]);
     frame.set_halign(gtk::Align::Center);
     frame.set_valign(gtk::Align::Center);
+    // set explicitly so the image's expand flags do not propagate up and stretch the dock
+    frame.set_hexpand(false);
+    frame.set_vexpand(false);
     frame.append(&img);
     let b = boxed(gtk::Orientation::Vertical, 6, &[]);
     b.append(&frame);
