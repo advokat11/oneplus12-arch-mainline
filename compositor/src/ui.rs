@@ -203,8 +203,8 @@ pub fn bar_svg(time: &str, batt: Option<(u32, bool)>) -> String {
 
 pub fn shade_svg() -> String {
     format!(
-        r##"<g filter="url(#blur)">{WALLPAPER}</g>
-<defs><filter id="blur" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="24"/></filter></defs>
+        r##"<g filter="url(#blur)"><g transform="translate(-60 -132) scale(1.25)">{WALLPAPER}</g></g>
+<defs><filter id="blur"><feGaussianBlur stdDeviation="24"/></filter></defs>
 <rect width="480" height="1056" fill="#000" fill-opacity="0.30"/>
 <rect x="190" y="1036" width="100" height="5" rx="2.5" fill="#fff" fill-opacity="0.9"/>"##
     )
@@ -258,4 +258,130 @@ pub fn dump(dir: &str, name: &str, (px, w, h): &(Vec<u8>, i32, i32)) {
     let size = tiny_skia::IntSize::from_wh(*w as u32, *h as u32).unwrap();
     let pm = tiny_skia::Pixmap::from_vec(px.clone(), size).unwrap();
     let _ = pm.save_png(format!("{dir}/{name}.png"));
+}
+
+// ---- control center (in the shade) ----
+
+pub const CC_Y: f64 = 70.0;
+pub const CC_H: f64 = 300.0; // height of the controls picture, from the shade's top
+const CONN_X: f64 = 24.0;
+const ROUND_R: f64 = 30.0;
+pub const PILL: (f64, f64, f64, f64) = (258.0, CC_Y, 95.0, 210.0);
+const BATT_X: f64 = 361.0;
+pub const SUN: f64 = 26.0;
+
+const TOGGLES: [(&str, &str); 4] = [
+    ("network-wireless", "/usr/share/icons/Adwaita/symbolic/devices/network-wireless-symbolic.svg"),
+    ("bluetooth", "/usr/share/icons/Adwaita/symbolic/devices/bluetooth-symbolic.svg"),
+    ("airplane", "/usr/share/icons/Adwaita/symbolic/status/airplane-mode-symbolic.svg"),
+    ("settings", "/usr/share/icons/Adwaita/symbolic/categories/preferences-system-symbolic.svg"),
+];
+
+/// Symbolic icons are grey; this filter paints them in one colour, keeping their shape.
+fn tint(id: &str, rgb: (f64, f64, f64)) -> String {
+    let (r, g, b) = rgb;
+    format!(
+        r#"<filter id="{id}"><feColorMatrix type="matrix" values="0 0 0 0 {r} 0 0 0 0 {g} 0 0 0 0 {b} 0 0 0 1 0"/></filter>"#
+    )
+}
+
+fn toggle_center(i: usize) -> (f64, f64) {
+    (CONN_X + 52.5 + (i % 2) as f64 * 105.0, CC_Y + 52.5 + (i / 2) as f64 * 105.0)
+}
+
+pub enum Ctl {
+    Toggle(usize),
+    Bright,
+}
+
+pub fn ctl_hit(x: f64, y: f64) -> Option<Ctl> {
+    for i in 0..TOGGLES.len() {
+        let (cx, cy) = toggle_center(i);
+        if (x - cx).hypot(y - cy) < ROUND_R + 12.0 {
+            return Some(Ctl::Toggle(i));
+        }
+    }
+    let (px, py, pw, ph) = PILL;
+    (x >= px && x < px + pw && y >= py && y < py + ph).then_some(Ctl::Bright)
+}
+
+/// on[i]: whether toggle i is lit (settings is never lit)
+pub fn controls_svg(on: [bool; 4], batt: Option<(u32, bool)>) -> String {
+    let glass = r##"fill="#fff" fill-opacity="0.16" stroke="#fff" stroke-opacity="0.28""##;
+    let mut s = format!("<defs>{}</defs>", tint("white", (1.0, 1.0, 1.0)));
+    let _ = write!(s, r#"<rect x="{CONN_X}" y="{CC_Y}" width="210" height="210" rx="30" {glass}/>"#);
+    for (i, (_, icon)) in TOGGLES.iter().enumerate() {
+        let (cx, cy) = toggle_center(i);
+        let fill = if on[i] { r##"fill="#3478f6""## } else { r##"fill="#fff" fill-opacity="0.18""## };
+        let _ = write!(
+            s,
+            r#"<circle cx="{cx}" cy="{cy}" r="{ROUND_R}" {fill}/><image x="{}" y="{}" width="24" height="24" href="{icon}" filter="url(#white)"/>"#,
+            cx - 12.0,
+            cy - 12.0
+        );
+    }
+    let (px, py, pw, ph) = PILL;
+    let _ = write!(s, r#"<rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="30" {glass}/>"#);
+    let _ = write!(s, r#"<rect x="{BATT_X}" y="{CC_Y}" width="95" height="210" rx="30" {glass}/>"#);
+    let (pct, sub) = match batt {
+        Some((p, ch)) => (format!("{p}%"), if ch { "Заряжается" } else { "От батареи" }),
+        None => ("—".into(), ""),
+    };
+    let tx = BATT_X + 14.0;
+    let _ = write!(
+        s,
+        r##"<text font-family="Inter" fill="#fff"><tspan x="{tx}" y="{}" font-size="13" fill-opacity="0.75">Батарея</tspan><tspan x="{tx}" y="{}" font-size="28" font-weight="700">{pct}</tspan><tspan x="{tx}" y="{}" font-size="11" fill-opacity="0.75">{sub}</tspan></text>"##,
+        CC_Y + 30.0,
+        CC_Y + 170.0,
+        CC_Y + 192.0
+    );
+    s
+}
+
+/// The lit part of the brightness pill; the compositor shows only its bottom share.
+pub fn pill_fill_svg() -> String {
+    let (_, _, w, h) = PILL;
+    format!(r##"<rect width="{w}" height="{h}" rx="30" fill="#fff" fill-opacity="0.92"/>"##)
+}
+
+/// Mid grey, so it reads on the lit and the unlit pill.
+pub fn sun_svg() -> String {
+    format!(
+        r#"<defs>{}</defs><image width="{SUN}" height="{SUN}" href="/usr/share/icons/Adwaita/symbolic/status/display-brightness-symbolic.svg" filter="url(#grey)"/>"#,
+        tint("grey", (0.55, 0.55, 0.58))
+    )
+}
+
+/// soft-blocked state of every rfkill switch of this type ("all" = any type)
+pub fn rfkill_blocked(kind: &str) -> bool {
+    let Ok(dir) = fs::read_dir("/sys/class/rfkill") else { return false };
+    let states: Vec<bool> = dir
+        .flatten()
+        .filter(|e| kind == "all" || read(e.path().join("type")) == kind)
+        .map(|e| read(e.path().join("soft")) == "1")
+        .collect();
+    !states.is_empty() && states.iter().all(|b| *b)
+}
+
+pub fn rfkill(block: bool, kind: &str) {
+    let _ = Command::new("rfkill").args([if block { "block" } else { "unblock" }, kind]).spawn();
+}
+
+fn backlight() -> Option<std::path::PathBuf> {
+    Some(fs::read_dir("/sys/class/backlight").ok()?.flatten().next()?.path())
+}
+
+/// 0..1
+pub fn brightness() -> f64 {
+    let Some(p) = backlight() else { return 0.5 };
+    let cur: f64 = read(p.join("brightness")).parse().unwrap_or(0.0);
+    let max: f64 = read(p.join("max_brightness")).parse().unwrap_or(1.0);
+    cur / max
+}
+
+/// Written straight to sysfs (group video, see shell/backlight.rules).
+pub fn set_brightness(v: f64) {
+    let Some(p) = backlight() else { return };
+    let max: f64 = read(p.join("max_brightness")).parse().unwrap_or(0.0);
+    let _ = fs::write(p.join("brightness"), format!("{}", (v * max).round().max(1.0)));
 }

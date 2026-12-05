@@ -115,7 +115,25 @@ struct Press {
     slot: TouchSlot,
     from: Point<f64, Logical>,
     to: Point<f64, Logical>,
-    home_swipe: bool,
+    kind: PressKind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PressKind {
+    Tap,
+    HomeSwipe,
+    Toggle(usize),
+    /// brightness when the finger went down
+    Bright(f64),
+}
+
+/// A texture element at a physical location; `crop` (logical, within the buffer) shows part of it.
+fn tex(r: &mut GlesRenderer, loc: (f64, f64), b: &MemoryRenderBuffer, crop: Option<Rectangle<f64, Logical>>) -> Option<Elem> {
+    let size = crop.map(|c| Size::from((c.size.w.round() as i32, c.size.h.round() as i32)));
+    MemoryRenderBufferRenderElement::from_buffer(r, loc, b, None, crop, size, Kind::Unspecified)
+        .map(Elem::Mem)
+        .map_err(|e| eprintln!("texture: {e:?}"))
+        .ok()
 }
 
 fn buffer((px, w, h): (Vec<u8>, i32, i32), scale: i32) -> MemoryRenderBuffer {
@@ -163,6 +181,11 @@ struct State {
     bar_buf: MemoryRenderBuffer,
     shade_buf: MemoryRenderBuffer,
     bar_text: (String, Option<(u32, bool)>),
+    ctl_buf: MemoryRenderBuffer,
+    fill_buf: MemoryRenderBuffer,
+    sun_buf: MemoryRenderBuffer,
+    ctl_state: ([bool; 4], Option<(u32, bool)>),
+    bright: f64,
 }
 
 impl State {
@@ -193,17 +216,21 @@ impl State {
         // Front to back: shade, status bar, then the open app or the home screen.
         let mut elems: Vec<Elem> = Vec::new();
         let r = &mut self.renderer;
-        let mut mem = |loc: (f64, f64), b: &MemoryRenderBuffer| {
-            MemoryRenderBufferRenderElement::from_buffer(r, loc, b, None, None, None, Kind::Unspecified)
-                .map(Elem::Mem)
-                .map_err(|e| eprintln!("texture: {e:?}"))
-                .ok()
-        };
         if self.shade_p > 0.0 {
             let y = -((1.0 - self.shade_p) * (self.size.h * SCALE) as f64).round();
-            elems.extend(mem((0.0, y), &self.shade_buf));
+            let s = SCALE as f64;
+            let (px, py, pw, ph) = ui::PILL;
+            let sun = ui::SUN;
+            elems.extend(tex(r, ((px + (pw - sun) / 2.0) * s, y + (py + ph - sun - 18.0) * s), &self.sun_buf, None));
+            let fill = (self.bright * ph).round();
+            if fill > 0.0 {
+                let crop = Rectangle::new((0.0, ph - fill).into(), (pw, fill).into());
+                elems.extend(tex(r, (px * s, y + (py + ph - fill) * s), &self.fill_buf, Some(crop)));
+            }
+            elems.extend(tex(r, (0.0, y), &self.ctl_buf, None));
+            elems.extend(tex(r, (0.0, y), &self.shade_buf, None));
         }
-        elems.extend(mem((0.0, 0.0), &self.bar_buf));
+        elems.extend(tex(r, (0.0, 0.0), &self.bar_buf, None));
         if self.current.is_some() {
             let bar = Rectangle::<i32, Physical>::from_size((self.size.w * SCALE, ui::BAR as i32 * SCALE).into());
             elems.push(Elem::Solid(SolidColorRenderElement::new(
@@ -218,12 +245,7 @@ impl State {
                 Err(e) => eprintln!("space: {e:?}"),
             }
         } else {
-            let r = &mut self.renderer;
-            elems.extend(
-                MemoryRenderBufferRenderElement::from_buffer(r, (0.0, 0.0), &self.home_buf, None, None, None, Kind::Unspecified)
-                    .map(Elem::Mem)
-                    .ok(),
-            );
+            elems.extend(tex(r, (0.0, 0.0), &self.home_buf, None));
         }
 
         match self.drm_output.render_frame(&mut self.renderer, &elems, [0.05, 0.06, 0.10, 1.0], FrameFlags::DEFAULT) {
@@ -332,7 +354,47 @@ impl State {
         }
     }
 
+    fn tick_controls(&mut self) {
+        let now = (
+            [!ui::rfkill_blocked("wlan"), !ui::rfkill_blocked("bluetooth"), ui::rfkill_blocked("all"), false],
+            ui::battery(),
+        );
+        if now != self.ctl_state {
+            self.ctl_state = now;
+            self.draw_controls();
+        }
+    }
+
+    fn draw_controls(&mut self) {
+        let (on, batt) = self.ctl_state;
+        self.ctl_buf = buffer(ui::rasterize(&ui::controls_svg(on, batt), ui::W, ui::CC_H, SCALE as f32), SCALE);
+        self.schedule();
+    }
+
+    fn toggle(&mut self, i: usize) {
+        let on = &mut self.ctl_state.0;
+        match i {
+            0 => ui::rfkill(on[0], "wlan"),
+            1 => ui::rfkill(on[1], "bluetooth"),
+            2 => {
+                ui::rfkill(!on[2], "all");
+                on[0] = on[2];
+                on[1] = on[2];
+            }
+            _ => {
+                self.animate_to(0.0);
+                if let Some(a) = self.apps.iter().position(|a| a.id == "glass-settings") {
+                    self.open_app(a);
+                }
+                return;
+            }
+        }
+        on[i] = !on[i];
+        self.draw_controls();
+    }
+
     fn tick_bar(&mut self) {
+        self.tick_controls();
         let now = (ui::clock(), ui::battery());
         if now != self.bar_text {
             self.bar_buf = buffer(ui::rasterize(&ui::bar_svg(&now.0, now.1), ui::W, ui::BAR, SCALE as f32), SCALE);
@@ -363,14 +425,29 @@ impl State {
             InputEvent::TouchDown { event } => {
                 let pos = event.position_transformed(size);
                 let slot = TouchEvent::slot(&event);
+                if self.shade_p == 1.0 && self.anim.is_none() && self.drag.is_none() && self.press.is_none() {
+                    let kind = match ui::ctl_hit(pos.x, pos.y) {
+                        Some(ui::Ctl::Toggle(i)) => Some(PressKind::Toggle(i)),
+                        Some(ui::Ctl::Bright) => Some(PressKind::Bright(self.bright)),
+                        None => None,
+                    };
+                    if let Some(kind) = kind {
+                        self.press = Some(Press { slot, from: pos, to: pos, kind });
+                        return;
+                    }
+                }
                 if self.drag.is_none() && (pos.y < EDGE || self.shade_p > 0.0) {
+                    if self.shade_p == 0.0 {
+                        self.bright = ui::brightness();
+                    }
                     self.anim = None;
                     self.drag = Some(Drag { slot, samples: vec![(Instant::now(), pos.y)] });
                     return;
                 }
                 let home_swipe = self.current.is_some() && pos.y > size.h as f64 - 24.0;
                 if self.press.is_none() && (home_swipe || self.current.is_none()) {
-                    self.press = Some(Press { slot, from: pos, to: pos, home_swipe });
+                    let kind = if home_swipe { PressKind::HomeSwipe } else { PressKind::Tap };
+                    self.press = Some(Press { slot, from: pos, to: pos, kind });
                     return;
                 }
                 let focus = self.surface_under(pos);
@@ -408,6 +485,15 @@ impl State {
                 }
                 if let Some(p) = self.press.as_mut().filter(|p| p.slot == slot) {
                     p.to = pos;
+                    if let PressKind::Bright(v0) = p.kind {
+                        // relative, like iOS: the pill does not jump to the finger
+                        let v = (v0 - (pos.y - p.from.y) / ui::PILL.3).clamp(0.01, 1.0);
+                        if v != self.bright {
+                            self.bright = v;
+                            ui::set_brightness(v);
+                            self.schedule();
+                        }
+                    }
                     return;
                 }
                 let focus = self.surface_under(pos);
@@ -429,14 +515,16 @@ impl State {
                 if self.press.as_ref().is_some_and(|p| p.slot == slot) {
                     let p = self.press.take().unwrap();
                     let (dx, dy) = (p.to.x - p.from.x, p.to.y - p.from.y);
-                    if p.home_swipe {
-                        if dy < -60.0 {
-                            self.show(None);
+                    let tap = dx.hypot(dy) < 12.0;
+                    match p.kind {
+                        PressKind::HomeSwipe if dy < -60.0 => self.show(None),
+                        PressKind::Tap if tap => {
+                            if let Some(ui::Hit::App(i)) = ui::hit(&self.apps, p.from.x, p.from.y) {
+                                self.open_app(i);
+                            }
                         }
-                    } else if dx.hypot(dy) < 12.0 {
-                        if let Some(ui::Hit::App(i)) = ui::hit(&self.apps, p.from.x, p.from.y) {
-                            self.open_app(i);
-                        }
+                        PressKind::Toggle(i) if tap => self.toggle(i),
+                        _ => {}
                     }
                     return;
                 }
@@ -703,6 +791,9 @@ fn main() {
     if let Ok(dir) = std::env::var("GLASS_DUMP") {
         ui::dump(&dir, "home", &ui::rasterize(&ui::home_svg(&apps), ui::W, ui::H, 1.0));
         ui::dump(&dir, "shade", &ui::rasterize(&ui::shade_svg(), ui::W, ui::H, 1.0));
+        let on = [true, false, false, false];
+        let body = format!("{}{}", ui::shade_svg(), ui::controls_svg(on, ui::battery()));
+        ui::dump(&dir, "control", &ui::rasterize(&body, ui::W, ui::H, 1.0));
         ui::dump(&dir, "bar", &ui::rasterize(&ui::bar_svg(&ui::clock(), ui::battery()), ui::W, ui::BAR, 1.0));
     }
     let mut state = State {
@@ -738,6 +829,11 @@ fn main() {
         shade_buf: buffer(ui::rasterize(&ui::shade_svg(), ui::W, ui::H, 1.0), 1),
         bar_buf: buffer(ui::rasterize("", ui::W, ui::BAR, 1.0), 1),
         bar_text: Default::default(),
+        ctl_buf: buffer(ui::rasterize("", ui::W, ui::CC_H, 1.0), 1),
+        fill_buf: buffer(ui::rasterize(&ui::pill_fill_svg(), ui::PILL.2, ui::PILL.3, SCALE as f32), SCALE),
+        sun_buf: buffer(ui::rasterize(&ui::sun_svg(), ui::SUN, ui::SUN, SCALE as f32), SCALE),
+        ctl_state: ([false; 4], None),
+        bright: ui::brightness(),
         apps,
         windows: Vec::new(),
         current: None,

@@ -87,6 +87,9 @@ status bar and shade as SVG (resvg) once, then only moves textures on the GPU.
 * Swipe down from the top edge: shade (follows the finger, flick to open/close).
 * Tap an icon: start the app, or bring back its window.
 * Swipe up from the bottom edge inside an app: home.
+* Shade = control center: Wi-Fi, Bluetooth, airplane mode, settings, a
+  brightness pill (drag it, relative like iOS) and the battery. The user needs
+  the `rfkill` group for the radio toggles (`usermod -aG rfkill user`).
 
 ```sh
 cargo build --release            # on the phone, in compositor/
