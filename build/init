@@ -1,0 +1,89 @@
+#!/bin/busybox sh
+# OnePlus 12 (waffle) mainline initramfs.
+# Boots Arch from the partition labelled "archroot"; on any failure (or with
+# "debugshell" on the kernel cmdline) it stays here and exposes a root shell
+# over USB networking: phone 172.16.42.1, host gets 172.16.42.2 by DHCP.
+/bin/busybox mkdir -p /proc /sys /dev /tmp /run /usr/bin /usr/sbin /sbin /newroot
+/bin/busybox --install -s
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+say() { echo "[waffle] $*" > /dev/tty0; echo "[waffle] $*" > /dev/kmsg; }
+say "OnePlus 12 mainline initramfs: $(uname -r)"
+
+boot_arch() {
+	grep -qw debugshell /proc/cmdline && { say "debugshell requested"; return 1; }
+	dev=""
+	i=0
+	while [ $i -lt 30 ]; do
+		dev=$(findfs LABEL=archroot 2>/dev/null) && [ -n "$dev" ] && break
+		sleep 1; i=$((i + 1))
+	done
+	[ -n "$dev" ] || { say "no partition labelled archroot"; return 1; }
+	mount -t ext4 -o rw,relatime "$dev" /newroot || { say "mount $dev failed"; return 1; }
+	if [ ! -x /newroot/usr/lib/systemd/systemd ]; then
+		say "no systemd on $dev"; umount /newroot; return 1
+	fi
+	say "switching to Arch on $dev"
+	umount /proc /sys
+	mount --move /dev /newroot/dev
+	exec switch_root /newroot /usr/lib/systemd/systemd
+}
+boot_arch
+
+# ---- fallback: debug shell over USB ----
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /tmp
+mount -t configfs configfs /sys/kernel/config 2>/dev/null
+
+udc=""
+i=0
+while [ $i -lt 60 ]; do
+	udc=$(ls /sys/class/udc 2>/dev/null | head -n1)
+	[ -n "$udc" ] && break
+	sleep 1; i=$((i + 1))
+done
+if [ -z "$udc" ]; then
+	say "no USB device controller after 60s; USB networking unavailable"
+else
+	G=/sys/kernel/config/usb_gadget/g1
+	mkdir -p $G/strings/0x409 $G/configs/c.1/strings/0x409 $G/functions/ncm.usb0
+	# Linux Foundation multifunction gadget + IAD class: Windows binds its
+	# inbox usbncm driver (18d1:d001 is claimed by Google's ADB driver).
+	echo 0x1d6b > $G/idVendor
+	echo 0x0104 > $G/idProduct
+	echo 0x0100 > $G/bcdDevice
+	echo 0x0200 > $G/bcdUSB
+	echo 0xEF > $G/bDeviceClass
+	echo 0x02 > $G/bDeviceSubClass
+	echo 0x01 > $G/bDeviceProtocol
+	echo "OnePlus" > $G/strings/0x409/manufacturer
+	echo "OnePlus 12 mainline" > $G/strings/0x409/product
+	echo "waffle" > $G/strings/0x409/serialnumber
+	echo "NCM" > $G/configs/c.1/strings/0x409/configuration
+	ln -s $G/functions/ncm.usb0 $G/configs/c.1/
+	echo "$udc" > $G/UDC
+	sleep 1
+	ifconfig usb0 172.16.42.1 netmask 255.255.255.0 up
+	cat > /tmp/udhcpd.conf <<EOF
+start 172.16.42.2
+end 172.16.42.2
+interface usb0
+max_leases 1
+option subnet 255.255.255.0
+EOF
+	touch /tmp/udhcpd.leases
+	udhcpd -S /tmp/udhcpd.conf
+	telnetd -l /bin/sh
+	say "USB $udc up: telnet 172.16.42.1"
+fi
+
+say "dropping to shell on tty0"
+while true; do
+	setsid cttyhack sh
+	sleep 1
+done

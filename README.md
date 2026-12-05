@@ -1,0 +1,96 @@
+# Arch Linux ARM on the OnePlus 12 (waffle, SM8650) — mainline kernel
+
+Native Arch Linux ARM on the OnePlus 12 (PJD110 / CPH2581, codename `waffle`,
+Snapdragon 8 Gen 3 "pineapple") with a mainline Linux 7.3-rc7 kernel. No
+Halium, no Android userspace. Android stays on slot A, Linux lives on slot B
+and boots through the stock ABL (GKI boot image v4 chain).
+
+Goal: an Omarchy-like Hyprland desktop on the phone.
+
+## Status
+
+| Hardware | State |
+|---|---|
+| Boot via stock ABL, slot B | works |
+| UFS storage, rootfs on a partition carved from userdata | works |
+| USB networking (NCM gadget, `172.16.42.1`, DHCP to the PC) + SSH | works |
+| ADSP / CDSP remoteprocs | works (started from rootfs by a systemd unit) |
+| Battery / charger reporting (pmic-glink battmgr) | works |
+| Wi-Fi (WCN7850, ath12k, iwd) | works (default Qualcomm MAC, no regdb yet) |
+| Display (msm DRM, DSC command mode panel through Pixelworks Iris 7 in analog bypass) | works, console on the panel |
+| GPU (Adreno 750) | firmware loads, mesa not tested yet |
+| Touch (Synaptics S3910, SPI) | not yet |
+| Bluetooth (WCN7850 UART) | not yet (no reply from the chip) |
+| Audio, keys (gpio-keys EPERM), cameras, modem, sensors | not yet |
+
+## Layout
+
+```
+kernel/   patches against v7.3-rc7 (git format-patch) and waffle_defconfig
+            0001-caihong-dt  OnePlus Pad 2 (caihong) DT from the pmOS port
+            0002-sm8650-soc  SM8650 SoC patches from the same port (panel patches skipped)
+            0003-waffle      OnePlus 12 DT (generated) + panel-oneplus-waffle driver
+build/    mkwaffle.py   generates sm8650-oneplus-waffle.dts from caihong
+          mkpanel.py    turns the lmdpdg-generated driver into panel-oneplus-waffle.c
+          mkimages.sh   builds boot / init_boot / vendor_boot / dtbo images
+          verify.sh     sanity checks before flashing (checkdtb.py needs your own live.dts)
+          init          initramfs: mounts LABEL=archroot and switch_roots to systemd;
+                        falls back to a USB telnet shell (or with "debugshell" on the cmdline)
+          rebootarg.c   tiny reboot(RESTART2, "bootloader") helper for the initramfs
+          f2fs_shrink.c online F2FS_IOC_RESIZE_FS, used to shrink userdata
+rootfs/   chroot-setup.sh  Arch setup (users, SSH keys, USB gadget, networkd, remoteprocs)
+          enter-chroot.sh / fix-fw.sh  run from Android root while installing
+tools/    flash-slot-b.ps1, back-to-android.ps1, tn.ps1 (one-shot telnet client)
+```
+
+Nothing here contains firmware or device dumps. Firmware (ADSP/CDSP, Adreno,
+WCN7850 board data) has to come from your own phone's vendor/firmware
+partitions; it goes to `/usr/lib/firmware/updates` on the rootfs.
+
+## Building
+
+Needs an aarch64 cross toolchain, `dtc`, AOSP `mkbootimg` (in `aosp-mkbootimg/`),
+AOSP `mkdtboimg.py`, and a static busybox in the build directory.
+
+```sh
+git clone --depth 1 --branch v7.3-rc7 https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
+cd linux && git am ../kernel/*.patch && cp ../kernel/waffle_defconfig arch/arm64/configs/
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- waffle_defconfig Image modules
+cd .. && TOP=$PWD sh build/mkimages.sh
+```
+
+## Flashing (slot B only)
+
+Back up your partitions first (modemst1/2, fsg, fsc, persist and the slot A
+images at least). The bootloader must be unlocked.
+
+```powershell
+tools\flash-slot-b.ps1        # checks out\SHA256SUMS, refuses unless current slot is a
+tools\back-to-android.ps1     # fastboot --set-active=a
+```
+
+From a running Arch system: `systemctl reboot --reboot-argument=bootloader`.
+
+## Notes and gotchas
+
+* MDSS stays off until the panel driver is loaded; the bootloader framebuffer
+  (simplefb at `0xd5100000`, 1440x3168) is used until msm takes over.
+* The panel receives its DSC PPS through vendor register `0x81` (page 7),
+  not the standard PPS command. The driver writes the PPS msm computed there,
+  so encoder and decoder always agree (msm uses pre-SCR RC tables, the vendor
+  PPS does not).
+* Iris 7: its reset (GPIO 97), power and wakeup lines are left untouched so it
+  stays in the analog bypass the bootloader set up.
+* WCN7850 needs `perst-gpios` (94) and the `RPMH_RF_CLK1` reference clock, both
+  missing from the Pad 2 DT.
+* systemd-networkd persists DHCP server leases: give the NCM gadget fixed MACs
+  or the one-address pool runs dry on the next boot.
+* FBE / metadata-encrypted `/data` cannot be decrypted from mainline; the Linux
+  rootfs is a separate partition carved out of userdata.
+
+## Credits
+
+* SM8650 / OnePlus Pad 2 mainline work: RubyLegend/opd2403-postmarketos.
+* Panel init sequence extracted with linux-mdss-dsi-panel-driver-generator.
+
+Kernel patches are GPL-2.0 like the kernel itself.

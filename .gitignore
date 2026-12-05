@@ -1,0 +1,8 @@
+out/
+backup/
+*.img
+*.tgz
+*.dtb
+live.dts
+waffle.dts
+__pycache__/

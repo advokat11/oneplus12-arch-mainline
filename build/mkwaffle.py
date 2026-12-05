@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Derive sm8650-oneplus-waffle.dts (OnePlus 12) from sm8650-oneplus-caihong.dts (Pad 2).
+Stage 1: simplefb console only; MDSS disabled so the bootloader splash stays alive."""
+import re, sys
+src, dst = sys.argv[1], sys.argv[2]
+s = open(src).read()
+
+def block_span(text, start, brace):
+    """brace = index of the node's opening '{'; return (start, end_after_closing_semicolon)."""
+    i = brace; depth = 0
+    for k in range(i, len(text)):
+        if text[k] == "{": depth += 1
+        elif text[k] == "}":
+            depth -= 1
+            if depth == 0:
+                e = text.index(";", k) + 1
+                if e < len(text) and text[e] == "\n": e += 1
+                return start, e
+    raise SystemExit("unbalanced at %d" % start)
+
+def drop(text, header_regex, required=True):
+    m = re.search(r"(?m)^[ \t]*" + header_regex + r"[^\n]*\{", text)
+    if not m:
+        if required: raise SystemExit("not found: " + header_regex)
+        return text
+    a, b = block_span(text, m.start(), m.end() - 1)
+    return text[:a] + text[b:]
+
+# board-level nodes that belong to the Pad 2 only
+for h in [r"&mdss_dsi0 ", r"&mdss_dsi0_out ", r"&mdss_dsi1_out ", r"&mdss_dsi1 ", r"&mdss_dsi1_phy ",
+          r"&mdss_dp0 ", r"&i2c2 ", r"&i2c6 ", r"&spi4 ", r"&i2c_hub_4 ", r"&i2c_hub_7 ",
+          r"&\{/sound\} ", r"&swr0 ", r"&lpass_vamacro ",
+          r"lcd_vsp_5p5: ", r"lcd_vsn_5p5: ",
+          r"ts_reset_active: ", r"ts_reset_suspend: ", r"ts_int_active: ", r"ts_int_suspend: ",
+          r"dsi_pw_reset_active: ", r"dsi_pw_reset_suspend: ", r"caihong_tdm_pins: "]:
+    s = drop(s, h)
+for n in (0, 1, 2, 3, 5, 6):
+    s = drop(s, r"&speaker_amp%d " % n)
+
+def sub1(pat, rep):
+    global s
+    s, n = re.subn(pat, rep, s, count=1)
+    if n != 1: raise SystemExit("substitution failed: " + pat)
+
+sub1(r'model = "[^"]*";', 'model = "OnePlus 12";')
+sub1(r'"oneplus,pad2"', '"oneplus,waffle"')
+# IDs ABL matches against (taken from this phone's stock dtbo table)
+sub1(r"oplus,project-id = <[^>]*>;", "oplus,project-id = <22825 22877>;")
+sub1(r"oplus,hw-id = <[^>]*>;", "oplus,hw-id = <0x08 0x09 0x10 0x18 0x19 0x20 0x21 0x28>;")
+sub1(r'chassis-type = "tablet";', 'chassis-type = "handset";')
+# simplefb: bootloader splash, 1440x3168 ARGB8888
+sub1(r"width = <3000>;", "width = <1440>;")
+sub1(r"height = <2120>;", "height = <3168>;")
+sub1(r"stride = <12000>;", "stride = <(1440 * 4)>;")
+# Gunyah RM message queue as reported by this phone's firmware
+sub1(r"resource-manager-rpc@516ed6657bae360a", "resource-manager-rpc@d4eb34ace45e5607")
+sub1(r"reg = <0x516ed665 0x7bae360a 0x516ed665 0x7baec896>;",
+     "reg = <0xd4eb34ac 0xe45e5607 0xd4eb34ac 0xe45ee399>;")
+# region reserved by waffle firmware but missing from caihong
+m = re.search(r"(?m)^\t\tsplash_region \{", s)
+if not m:
+    raise SystemExit("splash_region not found")
+s = (s[:m.start()]
+     + "\t\thwfence_shmem: hwfence-shmem@d4e23000 {\n"
+       "\t\t\treg = <0x0 0xd4e23000 0x0 0x2dd000>;\n"
+       "\t\t\tno-map;\n\t\t};\n\n"
+     + s[m.start():])
+
+s += """
+/* Panel + Iris rails as the vendor kernel drives them (vddio/px_v18r = L12B
+ * 1.8 V, vdd = L11B 1.2 V, vci = L13B 3.2 V). Nothing claims them in stage 1,
+ * so keep them on or regulator late cleanup turns the panel off after 30 s. */
+&vreg_l11b_1p2 {
+\tregulator-boot-on;
+\tregulator-always-on;
+};
+
+&vreg_l12b_1p8 {
+\tregulator-boot-on;
+\tregulator-always-on;
+};
+
+&vreg_l13b_3p0 {
+\tregulator-min-microvolt = <3200000>;
+\tregulator-max-microvolt = <3200000>;
+\tregulator-boot-on;
+\tregulator-always-on;
+};
+"""
+s += """
+/* Panel AA545 P_3 A0005 (1440x3168 DSC command mode) behind Pixelworks Iris 7.
+ * Iris stays in the analog bypass the bootloader set up (its reset/power lines
+ * are left alone), so DSI reaches the panel directly. MTP already describes
+ * reset 133, TE 86 and the rails; only the panel and the vout line differ. */
+&mdss {
+\tstatus = "okay";
+};
+
+&mdss_dsi0 {
+\tpanel@0 {
+\t\tcompatible = "oneplus,waffle-aa545-p3-panel";
+\t\tvout-gpios = <&tlmm 91 GPIO_ACTIVE_HIGH>;
+\t};
+};
+"""
+s += """
+/* WCN7850: PCIe endpoint reset/wake as on stock (perst 94, wake 96), and the
+ * RF_CLK1 reference clock the chip runs from (stock cnss votes it). */
+&pcie0 {
+	perst-gpios = <&tlmm 94 GPIO_ACTIVE_LOW>;
+	wake-gpios = <&tlmm 96 GPIO_ACTIVE_HIGH>;
+	pinctrl-0 = <&pcie0_default_state>;
+	pinctrl-names = "default";
+};
+
+&{/wcn7850-pmu} {
+	clocks = <&rpmhcc RPMH_RF_CLK1>;
+};
+"""
+open(dst, "w").write(s)
+print("wrote", dst)

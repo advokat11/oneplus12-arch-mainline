@@ -1,0 +1,25 @@
+/dts-v1/;
+/plugin/;
+
+/* Empty overlay so ABL has a matching dtbo entry and applies nothing
+ * vendor-specific on top of the mainline DTB. */
+/ {
+    model = "OnePlus 12 Overlay";
+    compatible = "qcom,pineapple-mtp", "qcom,pineapple", "qcom,pineapplep", "qcom,pineapplep-mtp", "qcom,mtp", "qcom,sm8650", "oneplus,waffle";
+
+    qcom,msm-id = <557 0x20000 577 0x20000>;
+    qcom,board-id = <8 0>;
+    oplus,project-id = <22825 22877>;
+    oplus,hw-id = <0x08 0x09 0x10 0x18 0x19 0x20 0x21 0x28>;
+
+    fragment@0 {
+        target-path = "/";
+        __overlay__ {
+            overlay-status = "okay";
+        };
+    };
+
+    __symbols__ { };
+    __fixups__ { };
+    __local_fixups__ { };
+};
