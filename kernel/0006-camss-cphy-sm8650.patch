@@ -1,0 +1,701 @@
+diff --git a/drivers/media/platform/qcom/camss/camss-csid-gen3.c b/drivers/media/platform/qcom/camss/camss-csid-gen3.c
+index 0fdbf75fb..aaf616d9c 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid-gen3.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-gen3.c
+@@ -66,6 +66,7 @@
+ #define		CSI2_RX_CFG0_VC_MODE		3
+ #define		CSI2_RX_CFG0_DL0_INPUT_SEL	4
+ #define		CSI2_RX_CFG0_PHY_NUM_SEL	20
++#define		CSI2_RX_CFG0_PHY_TYPE_SEL	BIT(24)
+ #define		CSI2_RX_CFG0_TPG_MUX_EN		BIT(27)
+ #define		CSI2_RX_CFG0_TPG_MUX_SEL	GENMASK(29, 28)
+ 
+@@ -124,6 +125,8 @@ static void __csid_configure_rx(struct csid_device *csid,
+ 	} else {
+ 		val |= (phy->csiphy_id + CSI2_RX_CFG0_PHY_SEL_BASE_IDX)
+ 			<< CSI2_RX_CFG0_PHY_NUM_SEL;
++		if (phy->cphy)
++			val |= CSI2_RX_CFG0_PHY_TYPE_SEL;
+ 	}
+ 
+ 	writel(val, csid->base + CSID_CSI2_RX_CFG0);
+diff --git a/drivers/media/platform/qcom/camss/camss-csid.c b/drivers/media/platform/qcom/camss/camss-csid.c
+index 48459b46a..fce65ccfa 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid.c
++++ b/drivers/media/platform/qcom/camss/camss-csid.c
+@@ -1292,6 +1292,7 @@ static int csid_link_setup(struct media_entity *entity,
+ 			lane_cfg = &csiphy->cfg.csi2->lane_cfg;
+ 			csid->phy.lane_cnt = lane_cfg->num_data;
+ 			csid->phy.lane_assign = csid_get_lane_assign(lane_cfg, lane_cfg->num_data);
++			csid->phy.cphy = lane_cfg->bus_type == V4L2_MBUS_CSI2_CPHY;
+ 			csid->tpg_linked = false;
+ 		}
+ 	}
+diff --git a/drivers/media/platform/qcom/camss/camss-csid.h b/drivers/media/platform/qcom/camss/camss-csid.h
+index 5296b10f6..00e2669db 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid.h
++++ b/drivers/media/platform/qcom/camss/camss-csid.h
+@@ -70,6 +70,7 @@ struct csid_phy_config {
+ 	u32 lane_assign;
+ 	u32 en_vc;
+ 	u8 need_vc_update;
++	bool cphy;
+ };
+ 
+ struct csid_device;
+diff --git a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+index dac8d2ecf..87967a57a 100644
+--- a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+@@ -921,6 +921,514 @@ csiphy_lane_regs lane_regs_x1e80100[] = {
+ 	{0x0C64, 0x7F, 0x00, CSIPHY_SKEW_CAL},
+ };
+ 
++struct csiphy_cphy_reg {
++	u16 addr;	/* trio 0, repeated at +0x400 and +0x800 */
++	u8 val;
++};
++
++struct csiphy_cphy_rate {
++	u64 bandwidth;	/* bit/s per trio */
++	const struct csiphy_cphy_reg *regs;
++	unsigned int num;
++};
++
++#define CPHY_RATE(t) (t), ARRAY_SIZE(t)
++
++/* CSIPHY v2.2.0 C-PHY trio settings, from Qualcomm's GPL camera-kernel (cam_csiphy_2_2_0_hwreg.h) */
++static const struct csiphy_cphy_reg cphy_trio_regs_sm8650[] = {
++	{ 0x2f4, 0x00 },
++	{ 0x2f8, 0x00 },
++	{ 0x2fc, 0x00 },
++	{ 0x2f0, 0xef },
++	{ 0x204, 0x00 },
++	{ 0x2e4, 0x00 },
++	{ 0x2e8, 0x7f },
++	{ 0x2ec, 0x7f },
++	{ 0x218, 0x3e },
++	{ 0x21c, 0x41 },
++	{ 0x220, 0x41 },
++	{ 0x224, 0x7f },
++	{ 0x228, 0x00 },
++	{ 0x22c, 0x00 },
++	{ 0x264, 0x01 },
++	{ 0x244, 0xb2 },
++	{ 0x310, 0x35 },
++	{ 0x2bc, 0xd0 },
++	{ 0x254, 0x00 },
++	{ 0x240, 0x00 },
++	{ 0x260, 0xa8 },
++	{ 0x284, 0x00 },
++	{ 0x290, 0x02 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_80Msps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x58 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x05 },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0x1f },
++	{ 0x208, 0x02 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x6b },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_100Msps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x58 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x05 },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0xb6 },
++	{ 0x208, 0x01 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x6b },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_200Msps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x58 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x05 },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0xe4 },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x33 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_300Msps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x58 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x05 },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0x9e },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x20 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_350Msps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x58 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x05 },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0x8a },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x20 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_400Msps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x58 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x05 },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0x7b },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x20 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_500Msps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x58 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x05 },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0x66 },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x20 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_600Msps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x58 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x05 },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0x58 },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x20 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_700Msps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x58 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x05 },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0x4e },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x20 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_800Msps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x58 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x05 },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0x46 },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x09 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_900Msps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x58 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x05 },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0x40 },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x09 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_1p0Gsps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x58 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x05 },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0x3c },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x09 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_1p2Gsps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x45 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x3d },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0x35 },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x09 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_1p5Gsps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x45 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x3d },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0x2e },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x09 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_1p7Gsps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x2e },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x3d },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0x2a },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x09 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_2p0Gsps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x2e },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x3d },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0x27 },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x00 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_2p1Gsps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x20 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x3d },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0x26 },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x00 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_2p35Gsps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x20 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x3d },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0x23 },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x00 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_2p5Gsps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x20 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x3d },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x03 },
++	{ 0x20c, 0x22 },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x00 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_2p6Gsps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x17 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x3d },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x01 },
++	{ 0x274, 0x00 },
++	{ 0x20c, 0x22 },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x00 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_2p8Gsps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x17 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x3d },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x01 },
++	{ 0x274, 0x00 },
++	{ 0x20c, 0x21 },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x00 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_3p0Gsps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x17 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x3d },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x01 },
++	{ 0x274, 0x00 },
++	{ 0x20c, 0x20 },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x00 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_3p3Gsps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x10 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x3d },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x01 },
++	{ 0x274, 0x00 },
++	{ 0x20c, 0x1e },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x00 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_3p5Gsps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x10 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x3d },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x01 },
++	{ 0x274, 0x00 },
++	{ 0x20c, 0x1e },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x00 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_4p0Gsps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x0c },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x3d },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x01 },
++	{ 0x274, 0x00 },
++	{ 0x20c, 0x1c },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x00 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_4p5Gsps[] = {
++	{ 0x268, 0xf1 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x06 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x3d },
++	{ 0x28c, 0x30 },
++	{ 0x270, 0x01 },
++	{ 0x274, 0x00 },
++	{ 0x20c, 0x1b },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x00 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_5p0Gsps[] = {
++	{ 0x268, 0x41 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x82 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x03 },
++	{ 0x28c, 0x33 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x00 },
++	{ 0x20c, 0x1a },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x00 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_5p5Gsps[] = {
++	{ 0x268, 0x41 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x80 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x03 },
++	{ 0x28c, 0x33 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x00 },
++	{ 0x20c, 0x19 },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x00 },
++};
++
++static const struct csiphy_cphy_reg cphy_sm8650_6p0Gsps[] = {
++	{ 0x268, 0x41 },
++	{ 0x294, 0x01 },
++	{ 0x278, 0x80 },
++	{ 0x288, 0x20 },
++	{ 0x26c, 0x03 },
++	{ 0x28c, 0x33 },
++	{ 0x270, 0x00 },
++	{ 0x274, 0x00 },
++	{ 0x20c, 0x19 },
++	{ 0x208, 0x00 },
++	{ 0x210, 0x00 },
++	{ 0x214, 0x00 },
++};
++
++/* bandwidth = symbol rate * 16 / 7 bits */
++static const struct csiphy_cphy_rate cphy_rates_sm8650[] = {
++	{ 182400000ULL, CPHY_RATE(cphy_sm8650_80Msps) },
++	{ 228000000ULL, CPHY_RATE(cphy_sm8650_100Msps) },
++	{ 456000000ULL, CPHY_RATE(cphy_sm8650_200Msps) },
++	{ 684000000ULL, CPHY_RATE(cphy_sm8650_300Msps) },
++	{ 798000000ULL, CPHY_RATE(cphy_sm8650_350Msps) },
++	{ 912000000ULL, CPHY_RATE(cphy_sm8650_400Msps) },
++	{ 1140000000ULL, CPHY_RATE(cphy_sm8650_500Msps) },
++	{ 1368000000ULL, CPHY_RATE(cphy_sm8650_600Msps) },
++	{ 1596000000ULL, CPHY_RATE(cphy_sm8650_700Msps) },
++	{ 1824000000ULL, CPHY_RATE(cphy_sm8650_800Msps) },
++	{ 2052000000ULL, CPHY_RATE(cphy_sm8650_900Msps) },
++	{ 2280000000ULL, CPHY_RATE(cphy_sm8650_1p0Gsps) },
++	{ 2736000000ULL, CPHY_RATE(cphy_sm8650_1p2Gsps) },
++	{ 3420000000ULL, CPHY_RATE(cphy_sm8650_1p5Gsps) },
++	{ 3876000000ULL, CPHY_RATE(cphy_sm8650_1p7Gsps) },
++	{ 4560000000ULL, CPHY_RATE(cphy_sm8650_2p0Gsps) },
++	{ 4788000000ULL, CPHY_RATE(cphy_sm8650_2p1Gsps) },
++	{ 5358000000ULL, CPHY_RATE(cphy_sm8650_2p35Gsps) },
++	{ 5700000000ULL, CPHY_RATE(cphy_sm8650_2p5Gsps) },
++	{ 5928000000ULL, CPHY_RATE(cphy_sm8650_2p6Gsps) },
++	{ 6384000000ULL, CPHY_RATE(cphy_sm8650_2p8Gsps) },
++	{ 6840000000ULL, CPHY_RATE(cphy_sm8650_3p0Gsps) },
++	{ 7524000000ULL, CPHY_RATE(cphy_sm8650_3p3Gsps) },
++	{ 7980000000ULL, CPHY_RATE(cphy_sm8650_3p5Gsps) },
++	{ 9120000000ULL, CPHY_RATE(cphy_sm8650_4p0Gsps) },
++	{ 10260000000ULL, CPHY_RATE(cphy_sm8650_4p5Gsps) },
++	{ 11400000000ULL, CPHY_RATE(cphy_sm8650_5p0Gsps) },
++	{ 12540000000ULL, CPHY_RATE(cphy_sm8650_5p5Gsps) },
++	{ 13680000000ULL, CPHY_RATE(cphy_sm8650_6p0Gsps) },
++};
++
+ static void csiphy_hw_version_read(struct csiphy_device *csiphy,
+ 				   struct device *dev)
+ {
+@@ -1116,6 +1624,14 @@ static u8 csiphy_get_lane_mask(struct csiphy_lanes_cfg *lane_cfg)
+ 	u8 lane_mask;
+ 	int i;
+ 
++	/* C-PHY trios sit on the odd bits and there is no clock lane */
++	if (lane_cfg->bus_type == V4L2_MBUS_CSI2_CPHY) {
++		lane_mask = 0;
++		for (i = 0; i < lane_cfg->num_data; i++)
++			lane_mask |= BIT(lane_cfg->data[i].pos * 2 + 1);
++		return lane_mask;
++	}
++
+ 	lane_mask = CSIPHY_3PH_CMN_CSI_COMMON_CTRL5_CLK_ENABLE;
+ 
+ 	for (i = 0; i < lane_cfg->num_data; i++)
+@@ -1148,6 +1664,55 @@ static bool csiphy_is_gen2(u32 version)
+ 	return ret;
+ }
+ 
++static void csiphy_cphy_write(struct csiphy_device *csiphy,
++			      const struct csiphy_cphy_reg *r, unsigned int n)
++{
++	unsigned int i, t;
++
++	for (i = 0; i < n; i++) {
++		for (t = 0; t < 3; t++)
++			writel(r[i].val, csiphy->base + r[i].addr + 0x400 * t);
++		if (r[i].addr == 0x2f0)
++			usleep_range(211, 250);
++	}
++}
++
++/*
++ * C-PHY bring-up for the SM8650 CSIPHY (v2.2.0), in the order Qualcomm's
++ * camera-kernel uses: lane enable, common, data rate table, trio table,
++ * release from reset. link_freq is half the symbol rate (V4L2 convention).
++ */
++static void csiphy_cphy_lanes_enable(struct csiphy_device *csiphy,
++				     s64 link_freq, u8 lane_mask)
++{
++	struct csiphy_device_regs *regs = csiphy->regs;
++	u64 bw = div_u64((u64)link_freq * 2 * 16, 7);
++	const struct csiphy_cphy_rate *r;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(cphy_rates_sm8650) - 1; i++)
++		if (bw <= cphy_rates_sm8650[i].bandwidth)
++			break;
++	r = &cphy_rates_sm8650[i];
++	dev_dbg(csiphy->camss->dev, "csiphy%u: C-PHY %llu bit/s per trio, table %llu\n",
++		csiphy->id, bw, r->bandwidth);
++
++	writel(lane_mask, csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 5));
++	writel(0, csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 33));
++	writel(0, csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 35));
++	udelay(1);
++	writel(0x7a, csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 7));
++	writel(CSIPHY_3PH_CMN_CSI_COMMON_CTRL6_COMMON_PWRDN_B,
++	       csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 6));
++
++	csiphy_cphy_write(csiphy, r->regs, r->num);
++	udelay(10);
++	csiphy_cphy_write(csiphy, cphy_trio_regs_sm8650, ARRAY_SIZE(cphy_trio_regs_sm8650));
++
++	writel(0x0e, csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 0));
++	usleep_range(3048, 3500);
++}
++
+ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
+ 				struct csiphy_config *cfg,
+ 				s64 link_freq, u8 lane_mask)
+@@ -1158,6 +1723,15 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
+ 	u8 val;
+ 	int i;
+ 
++	if (c->bus_type == V4L2_MBUS_CSI2_CPHY) {
++		if (csiphy->camss->res->version != CAMSS_8650) {
++			dev_err(csiphy->camss->dev, "C-PHY is not supported on this SoC\n");
++			return;
++		}
++		csiphy_cphy_lanes_enable(csiphy, link_freq, lane_mask);
++		goto irq_mask;
++	}
++
+ 	settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
+ 
+ 	val = CSIPHY_3PH_CMN_CSI_COMMON_CTRL5_CLK_ENABLE;
+@@ -1184,6 +1758,7 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
+ 	else
+ 		csiphy_gen1_config_lanes(csiphy, cfg, settle_cnt);
+ 
++irq_mask:
+ 	/* IRQ_MASK registers - disable all interrupts */
+ 	for (i = 11; i < 22; i++) {
+ 		writel_relaxed(0, csiphy->base +
+diff --git a/drivers/media/platform/qcom/camss/camss-csiphy.h b/drivers/media/platform/qcom/camss/camss-csiphy.h
+index 9d9657b82..dd8d384d0 100644
+--- a/drivers/media/platform/qcom/camss/camss-csiphy.h
++++ b/drivers/media/platform/qcom/camss/camss-csiphy.h
+@@ -33,8 +33,10 @@ struct csiphy_lane {
+  * @num_data: number of data lanes
+  * @data:     data lanes configuration
+  * @clk:      clock lane configuration (only for D-PHY)
++ * @bus_type: V4L2_MBUS_CSI2_DPHY or V4L2_MBUS_CSI2_CPHY
+  */
+ struct csiphy_lanes_cfg {
++	enum v4l2_mbus_type bus_type;
+ 	int num_data;
+ 	struct csiphy_lane *data;
+ 	struct csiphy_lane clk;
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index 2123f6388..1a63a0637 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -4754,11 +4754,9 @@ static int camss_parse_endpoint_node(struct device *dev,
+ 	if (ret)
+ 		return ret;
+ 
+-	/*
+-	 * Most SoCs support both D-PHY and C-PHY standards, but currently only
+-	 * D-PHY is supported in the driver.
+-	 */
+-	if (vep.bus_type != V4L2_MBUS_CSI2_DPHY) {
++	/* C-PHY is only wired up for the SM8650 CSIPHY so far */
++	if (vep.bus_type != V4L2_MBUS_CSI2_DPHY &&
++	    vep.bus_type != V4L2_MBUS_CSI2_CPHY) {
+ 		dev_err(dev, "Unsupported bus type %d\n", vep.bus_type);
+ 		return -EINVAL;
+ 	}
+@@ -4766,6 +4764,7 @@ static int camss_parse_endpoint_node(struct device *dev,
+ 	csd->interface.csiphy_id = vep.base.port;
+ 
+ 	mipi_csi2 = &vep.bus.mipi_csi2;
++	lncfg->bus_type = vep.bus_type;
+ 	lncfg->clk.pos = mipi_csi2->clock_lane;
+ 	lncfg->clk.pol = mipi_csi2->lane_polarities[0];
+ 	lncfg->num_data = mipi_csi2->num_data_lanes;

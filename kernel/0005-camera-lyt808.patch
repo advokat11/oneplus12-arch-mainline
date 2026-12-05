@@ -1,14 +1,15 @@
 diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
-index 5c52007f9..a12c1b5cd 100644
+index 5c52007f9..0d7b73d0a 100644
 --- a/drivers/media/i2c/Kconfig
 +++ b/drivers/media/i2c/Kconfig
-@@ -137,6 +137,12 @@ config VIDEO_HI847
+@@ -137,6 +137,13 @@ config VIDEO_HI847
            To compile this driver as a module, choose M here: the
            module will be called hi847.
  
 +config VIDEO_LYT808
 +	tristate "Sony LYT-808 sensor support"
 +	depends on OF && I2C
++	select V4L2_CCI_I2C
 +	help
 +	  Sony LYT-808 image sensor, the OnePlus 12 main camera.
 +
@@ -29,55 +30,66 @@ index d04bd5724..006dd5a74 100644
  obj-$(CONFIG_VIDEO_IMX219) += imx219.o
 diff --git a/drivers/media/i2c/lyt808.c b/drivers/media/i2c/lyt808.c
 new file mode 100644
-index 000000000..d94bd0273
+index 000000000..8d5e5f121
 --- /dev/null
 +++ b/drivers/media/i2c/lyt808.c
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,379 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
-+ * Sony LYT-808 image sensor (OnePlus 12 main camera).
++ * Sony LYT-808 image sensor (OnePlus 12 main camera), MIPI C-PHY, 3 trios.
 + *
-+ * Stage 1: power the sensor up and identify it on the bus. Streaming comes
-+ * once the register tables are known.
++ * One mode: 2048x1152 RAW10, 4x4 binned from the 16:9 crop. The register
++ * tables are not in the driver: they come from the phone's own CamX sensor
++ * module, converted by tools/lyt808-fw.py into firmware file lyt808.bin.
 + */
 +#include <linux/clk.h>
 +#include <linux/delay.h>
++#include <linux/firmware.h>
 +#include <linux/gpio/consumer.h>
 +#include <linux/i2c.h>
 +#include <linux/module.h>
++#include <linux/pm_runtime.h>
 +#include <linux/regulator/consumer.h>
++#include <linux/unaligned.h>
++#include <media/v4l2-cci.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-subdev.h>
 +
-+#define LYT808_REG_ID	0x0016
-+#define LYT808_ID	0x9186
++#define LYT808_REG_ID		CCI_REG16(0x0016)
++#define LYT808_ID		0x9186
++#define LYT808_REG_MODE_SELECT	CCI_REG8(0x0100)
++
++#define LYT808_WIDTH		2048
++#define LYT808_HEIGHT		1152
++#define LYT808_CODE		MEDIA_BUS_FMT_SRGGB10_1X10
++#define LYT808_TRIOS		3
++#define LYT808_FW		"lyt808.bin"
++#define LYT808_FW_MAGIC		"LYT808\0\1"
 +
 +/* in power-up order */
 +static const char * const lyt808_supplies[] = { "vio", "vana", "vana2", "vdig" };
 +
 +struct lyt808 {
 +	struct device *dev;
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++	struct regmap *regmap;
 +	struct clk *mclk;
 +	struct gpio_desc *reset;
 +	struct regulator_bulk_data supplies[ARRAY_SIZE(lyt808_supplies)];
++	struct v4l2_ctrl_handler ctrls;
++	s64 link_freq;
 +};
 +
-+static int lyt808_read16(struct i2c_adapter *adap, u16 addr, u16 reg, u16 *val)
++static inline struct lyt808 *to_lyt808(struct v4l2_subdev *sd)
 +{
-+	u8 tx[2] = { reg >> 8, reg & 0xff };
-+	u8 rx[2];
-+	struct i2c_msg msgs[2] = {
-+		{ .addr = addr, .flags = 0, .len = 2, .buf = tx },
-+		{ .addr = addr, .flags = I2C_M_RD, .len = 2, .buf = rx },
-+	};
-+	int ret = i2c_transfer(adap, msgs, 2);
-+
-+	if (ret != 2)
-+		return ret < 0 ? ret : -EIO;
-+	*val = rx[0] << 8 | rx[1];
-+	return 0;
++	return container_of(sd, struct lyt808, sd);
 +}
 +
-+static int lyt808_power_on(struct lyt808 *s)
++static int lyt808_power_on(struct device *dev)
 +{
++	struct lyt808 *s = to_lyt808(dev_get_drvdata(dev));
 +	int i, ret;
 +
 +	gpiod_set_value_cansleep(s->reset, 1);
@@ -100,14 +112,191 @@ index 000000000..d94bd0273
 +	return ret;
 +}
 +
-+static void lyt808_power_off(struct lyt808 *s)
++static int lyt808_power_off(struct device *dev)
 +{
++	struct lyt808 *s = to_lyt808(dev_get_drvdata(dev));
 +	int i;
 +
 +	gpiod_set_value_cansleep(s->reset, 1);
 +	clk_disable_unprepare(s->mclk);
 +	for (i = ARRAY_SIZE(s->supplies) - 1; i >= 0; i--)
 +		regulator_disable(s->supplies[i].consumer);
++	return 0;
++}
++
++/* init table, then the mode table: (u16 addr, u8 value, u8 delay_ms) each */
++static int lyt808_write_tables(struct lyt808 *s)
++{
++	const struct firmware *fw;
++	const u8 *p;
++	size_t n;
++	int ret;
++
++	ret = request_firmware(&fw, LYT808_FW, s->dev);
++	if (ret)
++		return ret;
++	if (fw->size < 12 || memcmp(fw->data, LYT808_FW_MAGIC, 8)) {
++		ret = -EINVAL;
++		goto out;
++	}
++	n = get_unaligned_le16(fw->data + 8) + get_unaligned_le16(fw->data + 10);
++	if (fw->size != 12 + 4 * n) {
++		ret = -EINVAL;
++		goto out;
++	}
++	for (p = fw->data + 12; n--; p += 4) {
++		cci_write(s->regmap, CCI_REG8(get_unaligned_le16(p)), p[2], &ret);
++		if (p[3])
++			msleep(p[3]);
++	}
++out:
++	if (ret)
++		dev_err(s->dev, "%s: %d\n", LYT808_FW, ret);
++	release_firmware(fw);
++	return ret;
++}
++
++static int lyt808_enable_streams(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state, u32 pad,
++				 u64 streams_mask)
++{
++	struct lyt808 *s = to_lyt808(sd);
++	int ret;
++
++	ret = pm_runtime_resume_and_get(s->dev);
++	if (ret)
++		return ret;
++	ret = lyt808_write_tables(s);
++	if (!ret)
++		ret = cci_write(s->regmap, LYT808_REG_MODE_SELECT, 1, NULL);
++	if (ret)
++		pm_runtime_put(s->dev);
++	return ret;
++}
++
++static int lyt808_disable_streams(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state, u32 pad,
++				  u64 streams_mask)
++{
++	struct lyt808 *s = to_lyt808(sd);
++
++	cci_write(s->regmap, LYT808_REG_MODE_SELECT, 0, NULL);
++	pm_runtime_put(s->dev);
++	return 0;
++}
++
++static void lyt808_fill_fmt(struct v4l2_mbus_framefmt *f)
++{
++	*f = (struct v4l2_mbus_framefmt) {
++		.width = LYT808_WIDTH,
++		.height = LYT808_HEIGHT,
++		.code = LYT808_CODE,
++		.field = V4L2_FIELD_NONE,
++		.colorspace = V4L2_COLORSPACE_RAW,
++		.ycbcr_enc = V4L2_YCBCR_ENC_601,
++		.quantization = V4L2_QUANTIZATION_FULL_RANGE,
++		.xfer_func = V4L2_XFER_FUNC_NONE,
++	};
++}
++
++static int lyt808_init_state(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *state)
++{
++	lyt808_fill_fmt(v4l2_subdev_state_get_format(state, 0));
++	return 0;
++}
++
++static int lyt808_set_fmt(struct v4l2_subdev *sd,
++			  struct v4l2_subdev_state *state,
++			  struct v4l2_subdev_format *fmt)
++{
++	/* one mode only */
++	lyt808_fill_fmt(&fmt->format);
++	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
++	return 0;
++}
++
++static int lyt808_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index)
++		return -EINVAL;
++	code->code = LYT808_CODE;
++	return 0;
++}
++
++static int lyt808_enum_frame_size(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state,
++				  struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->index || fse->code != LYT808_CODE)
++		return -EINVAL;
++	fse->min_width = fse->max_width = LYT808_WIDTH;
++	fse->min_height = fse->max_height = LYT808_HEIGHT;
++	return 0;
++}
++
++static const struct v4l2_subdev_video_ops lyt808_video_ops = {
++	.s_stream = v4l2_subdev_s_stream_helper,
++};
++
++static const struct v4l2_subdev_pad_ops lyt808_pad_ops = {
++	.enum_mbus_code = lyt808_enum_mbus_code,
++	.enum_frame_size = lyt808_enum_frame_size,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.set_fmt = lyt808_set_fmt,
++	.enable_streams = lyt808_enable_streams,
++	.disable_streams = lyt808_disable_streams,
++};
++
++static const struct v4l2_subdev_ops lyt808_subdev_ops = {
++	.video = &lyt808_video_ops,
++	.pad = &lyt808_pad_ops,
++};
++
++static const struct v4l2_subdev_internal_ops lyt808_internal_ops = {
++	.init_state = lyt808_init_state,
++};
++
++/* C-PHY: link_freq is half the symbol rate, 16 bits per 7 symbols */
++static int lyt808_init_controls(struct lyt808 *s)
++{
++	struct v4l2_ctrl_handler *h = &s->ctrls;
++	u64 pixel_rate = div_u64(s->link_freq * 2 * LYT808_TRIOS * 16, 7 * 10);
++	struct v4l2_ctrl *c;
++
++	v4l2_ctrl_handler_init(h, 2);
++	c = v4l2_ctrl_new_int_menu(h, NULL, V4L2_CID_LINK_FREQ, 0, 0, &s->link_freq);
++	if (c)
++		c->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++	v4l2_ctrl_new_std(h, NULL, V4L2_CID_PIXEL_RATE, pixel_rate, pixel_rate, 1,
++			  pixel_rate);
++	if (h->error)
++		return h->error;
++	s->sd.ctrl_handler = h;
++	return 0;
++}
++
++static int lyt808_parse_endpoint(struct lyt808 *s)
++{
++	struct v4l2_fwnode_endpoint ep = { .bus_type = V4L2_MBUS_CSI2_CPHY };
++	struct fwnode_handle *fw;
++	int ret;
++
++	fw = fwnode_graph_get_next_endpoint(dev_fwnode(s->dev), NULL);
++	if (!fw)
++		return dev_err_probe(s->dev, -EINVAL, "no endpoint\n");
++	ret = v4l2_fwnode_endpoint_alloc_parse(fw, &ep);
++	fwnode_handle_put(fw);
++	if (ret)
++		return dev_err_probe(s->dev, ret, "endpoint is not C-PHY\n");
++	if (ep.bus.mipi_csi2.num_data_lanes != LYT808_TRIOS || ep.nr_of_link_frequencies != 1)
++		ret = dev_err_probe(s->dev, -EINVAL, "need 3 trios and one link frequency\n");
++	else
++		s->link_freq = ep.link_frequencies[0];
++	v4l2_fwnode_endpoint_free(&ep);
++	return ret;
 +}
 +
 +static int lyt808_probe(struct i2c_client *client)
@@ -115,13 +304,16 @@ index 000000000..d94bd0273
 +	struct device *dev = &client->dev;
 +	struct lyt808 *s;
 +	int i, ret;
-+	u16 id;
++	u64 id;
 +
 +	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
 +	if (!s)
 +		return -ENOMEM;
 +	s->dev = dev;
 +
++	s->regmap = devm_cci_regmap_init_i2c(client, 16);
++	if (IS_ERR(s->regmap))
++		return PTR_ERR(s->regmap);
 +	s->mclk = devm_clk_get(dev, NULL);
 +	if (IS_ERR(s->mclk))
 +		return dev_err_probe(dev, PTR_ERR(s->mclk), "no mclk\n");
@@ -133,21 +325,73 @@ index 000000000..d94bd0273
 +	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(s->supplies), s->supplies);
 +	if (ret)
 +		return dev_err_probe(dev, ret, "no supplies\n");
++	ret = lyt808_parse_endpoint(s);
++	if (ret)
++		return ret;
 +
-+	ret = lyt808_power_on(s);
++	v4l2_i2c_subdev_init(&s->sd, client, &lyt808_subdev_ops);
++	s->sd.internal_ops = &lyt808_internal_ops;
++
++	ret = lyt808_power_on(dev);
 +	if (ret)
 +		return dev_err_probe(dev, ret, "power on\n");
-+	ret = lyt808_read16(client->adapter, client->addr, LYT808_REG_ID, &id);
-+	lyt808_power_off(s);
++	ret = cci_read(s->regmap, LYT808_REG_ID, &id, NULL);
++	if (!ret && id != LYT808_ID)
++		ret = dev_err_probe(dev, -ENODEV, "chip id 0x%04llx, expected 0x%04x\n",
++				    id, LYT808_ID);
++	lyt808_power_off(dev);
 +	if (ret)
 +		return dev_err_probe(dev, ret, "no answer on the bus\n");
-+	if (id != LYT808_ID)
-+		return dev_err_probe(dev, -ENODEV, "chip id 0x%04x, expected 0x%04x\n",
-+				     id, LYT808_ID);
-+	dev_info(dev, "LYT-808 found (id 0x%04x)\n", id);
 +
++	ret = lyt808_init_controls(s);
++	if (ret)
++		goto free_ctrls;
++
++	s->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	s->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++	s->pad.flags = MEDIA_PAD_FL_SOURCE;
++	ret = media_entity_pads_init(&s->sd.entity, 1, &s->pad);
++	if (ret)
++		goto free_ctrls;
++	s->sd.state_lock = s->ctrls.lock;
++	ret = v4l2_subdev_init_finalize(&s->sd);
++	if (ret)
++		goto cleanup_entity;
++
++	pm_runtime_enable(dev);
++	ret = v4l2_async_register_subdev_sensor(&s->sd);
++	if (ret)
++		goto disable_pm;
++
++	dev_info(dev, "LYT-808 (id 0x%04llx), C-PHY link %lld Hz\n", id, s->link_freq);
 +	return 0;
++
++disable_pm:
++	pm_runtime_disable(dev);
++	v4l2_subdev_cleanup(&s->sd);
++cleanup_entity:
++	media_entity_cleanup(&s->sd.entity);
++free_ctrls:
++	v4l2_ctrl_handler_free(&s->ctrls);
++	return ret;
 +}
++
++static void lyt808_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct lyt808 *s = to_lyt808(sd);
++
++	v4l2_async_unregister_subdev(sd);
++	v4l2_subdev_cleanup(sd);
++	media_entity_cleanup(&sd->entity);
++	v4l2_ctrl_handler_free(&s->ctrls);
++	pm_runtime_disable(&client->dev);
++	if (!pm_runtime_status_suspended(&client->dev))
++		lyt808_power_off(&client->dev);
++	pm_runtime_set_suspended(&client->dev);
++}
++
++static DEFINE_RUNTIME_DEV_PM_OPS(lyt808_pm_ops, lyt808_power_off, lyt808_power_on, NULL);
 +
 +static const struct of_device_id lyt808_of_match[] = {
 +	{ .compatible = "sony,lyt808" },
@@ -159,10 +403,13 @@ index 000000000..d94bd0273
 +	.driver = {
 +		.name = "lyt808",
 +		.of_match_table = lyt808_of_match,
++		.pm = pm_ptr(&lyt808_pm_ops),
 +	},
 +	.probe = lyt808_probe,
++	.remove = lyt808_remove,
 +};
 +module_i2c_driver(lyt808_driver);
 +
 +MODULE_DESCRIPTION("Sony LYT-808 image sensor driver");
++MODULE_FIRMWARE(LYT808_FW);
 +MODULE_LICENSE("GPL");

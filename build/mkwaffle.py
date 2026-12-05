@@ -173,6 +173,33 @@ s += """
 		vana-supply = <&vreg_l6m_2p8>;
 		vana2-supply = <&vreg_l3m_2p8>;
 		vdig-supply = <&vreg_l1m_1p1>;
+
+		port {
+			lyt808_ep: endpoint {
+				bus-type = <1>; /* MEDIA_BUS_TYPE_CSI2_CPHY */
+				data-lanes = <0 1 2>;
+				/* half the symbol rate: IOP PLL 2924.8 MHz / 2 */
+				link-frequencies = /bits/ 64 <731200000>;
+				remote-endpoint = <&csiphy1_ep>;
+			};
+		};
+	};
+};
+
+/* CSIPHY0/1 rails as on stock: L2I 0.88 V, L3I 1.2 V */
+&camss {
+	vdd-csiphy01-0p9-supply = <&vreg_l2i_0p88>;
+	vdd-csiphy01-1p2-supply = <&vreg_l3i_1p2>;
+	status = "okay";
+
+	ports {
+		port@1 {
+			csiphy1_ep: endpoint {
+				bus-type = <1>; /* MEDIA_BUS_TYPE_CSI2_CPHY */
+				data-lanes = <0 1 2>;
+				remote-endpoint = <&lyt808_ep>;
+			};
+		};
 	};
 };
 """

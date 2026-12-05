@@ -23,7 +23,7 @@ Goal: an Omarchy-like Hyprland desktop on the phone.
 | Compositor (`compositor/`, Rust on Smithay, draws the shell itself) | early: home screen, status bar, dock, app launch, shade at ~116 fps |
 | Old phone shell (`shell/`, Rust + GTK4 on Hyprland 0.57) | works (cover, home, dock, control center, switcher, power menu, settings), being replaced |
 | Bluetooth (WCN7850 UART) | not yet (no reply from the chip) |
-| Main camera (Sony LYT-808, CCI0 at 0x1a) | stage 1: powered and identified (`lyt808`, chip id 0x9186), no streaming yet |
+| Main camera (Sony LYT-808, C-PHY 3 trios on CSIPHY1) | raw frames: 2048x1152 RAW10 at 240 fps through CAMSS (no AE/AWB, no ISP yet) |
 | Other cameras (IMX581 wide, OV64B40 tele, IMX615 front) | not yet |
 | Audio, keys (gpio-keys EPERM), modem, sensors | not yet |
 
@@ -35,6 +35,8 @@ kernel/   patches against v7.3-rc7 (git format-patch) and waffle_defconfig
             0002-sm8650-soc  SM8650 SoC patches from the same port (panel patches skipped)
             0003-waffle      OnePlus 12 DT (generated) + panel-oneplus-waffle driver
             0004-touch       synaptics_tcm_spi driver + S3910 node on SPI4
+            0005-camera-lyt808  lyt808 sensor driver (plain diff, git apply)
+            0006-camss-cphy-sm8650  C-PHY for the SM8650 CSIPHY/CSID (plain diff, git apply)
 build/    mkwaffle.py   generates sm8650-oneplus-waffle.dts from caihong
           mkpanel.py    turns the lmdpdg-generated driver into panel-oneplus-waffle.c
           mkimages.sh   builds boot / init_boot / vendor_boot / dtbo images
@@ -48,6 +50,7 @@ rootfs/   chroot-setup.sh  Arch setup (users, SSH keys, USB gadget, networkd, re
 compositor/ glass: phone compositor in Rust on Smithay (DRM/GBM/GLES, libinput touch, resvg shell)
 shell/    glass-shell: older phone shell in Rust (GTK4 + gtk4-layer-shell), hyprland.lua, install.sh
 tools/    flash-slot-b.ps1, back-to-android.ps1, tn.ps1 (one-shot telnet client)
+          lyt808-fw.py  builds the camera's register file from your own odm partition
 ```
 
 Nothing here contains firmware or device dumps. Firmware (ADSP/CDSP, Adreno,
@@ -61,7 +64,7 @@ AOSP `mkdtboimg.py`, and a static busybox in the build directory.
 
 ```sh
 git clone --depth 1 --branch v7.3-rc7 https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
-cd linux && git am ../kernel/*.patch && cp ../kernel/waffle_defconfig arch/arm64/configs/
+cd linux && git am ../kernel/000[1-4]*.patch && git apply ../kernel/000[5-6]*.patch && cp ../kernel/waffle_defconfig arch/arm64/configs/
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- waffle_defconfig Image modules
 cd .. && TOP=$PWD sh build/mkimages.sh
 ```
@@ -138,6 +141,27 @@ glass-shell cover|home|control|switcher|power   # drive it from a shell or keybi
 
 Hyprland 0.57 uses a Lua config (`hyprland.lua`) and Lua dispatchers
 (`hyprctl dispatch 'hl.dsp.focus({ workspace = 1 })'`).
+
+## Camera
+
+The main camera is a Sony LYT-808 on CCI0 (0x1a) wired to CSIPHY1 as MIPI
+C-PHY with 3 trios. Mainline CAMSS only did D-PHY; `0006` adds C-PHY for the
+SM8650 CSIPHY (v2.2.0 sequence and per-rate tables from Qualcomm's GPL
+camera-kernel) and sets the CSID PHY type. The sensor's register tables are
+Sony/OnePlus data, so the driver loads them from firmware file `lyt808.bin`,
+which you build from your own phone's odm partition:
+
+```sh
+python3 tools/lyt808-fw.py /odm/lib64/camera/com.qti.sensormodule.sunny_lyt808.bin     /usr/lib/firmware/updates/lyt808.bin
+media-ctl -l '"msm_csiphy1":1->"msm_csid0":0[1],"msm_csid0":1->"msm_vfe0_rdi0":0[1]'
+F="SRGGB10_1X10/2048x1152 field:none"
+media-ctl -V "\"lyt808 1-001a\":0[fmt:$F],\"msm_csiphy1\":0[fmt:$F],\"msm_csid0\":0[fmt:$F],\"msm_csid0\":1[fmt:$F],\"msm_vfe0_rdi0\":0[fmt:$F]"
+v4l2-ctl -d /dev/video0 --set-fmt-video=width=2048,height=1152,pixelformat=pRAA     --stream-mmap --stream-count=4 --stream-to=frame.raw
+```
+
+The sensor's colour bar test pattern (`0x0601 = 2`) comes through bit exact,
+Bayer order RGGB. Exposure and gain are still the table defaults: no
+controls, no AE/AWB, no focus (AK7316) or OIS yet.
 
 ## Notes and gotchas
 
