@@ -20,7 +20,7 @@ Goal: an Omarchy-like Hyprland desktop on the phone.
 | Display (msm DRM, DSC command mode panel through Pixelworks Iris 7 in analog bypass) | works, 1440x3168 @ 120 Hz |
 | GPU (Adreno 750) | works (mesa freedreno, Hyprland renders on it) |
 | Touch (Synaptics S3910, SPI) | works (new `synaptics_tcm_spi` driver, TouchComm v1) |
-| Compositor (`compositor/`, Rust on Smithay, draws the shell itself) | early: home screen, status bar, dock, app launch, shade at ~116 fps |
+| Compositor (`compositor/`, Rust on Smithay, draws the shell itself) | early: home screen, status bar, dock, app launch, shade at ~116 fps, camera |
 | Old phone shell (`shell/`, Rust + GTK4 on Hyprland 0.57) | works (cover, home, dock, control center, switcher, power menu, settings), being replaced |
 | Bluetooth (WCN7850 UART) | not yet (no reply from the chip) |
 | Main camera (Sony LYT-808, C-PHY 3 trios on CSIPHY1) | photos: 2048x1152 RAW10, exposure/gain controls, AK7316 focus, `tools/camshot.py` (no ISP, no OIS yet) |
@@ -93,6 +93,11 @@ status bar and shade as SVG (resvg) once, then only moves textures on the GPU.
 * Swipe down from the top edge: shade (follows the finger, flick to open/close).
 * Tap an icon: start the app, or bring back its window.
 * Swipe up from the bottom edge inside an app: home.
+* Camera icon (shown when `/dev/media0` exists): live preview of the main
+  camera at 30 fps with auto exposure, grey-world white balance and contrast
+  AF; tap the picture to refocus, the round button saves a PNG to
+  `~/Pictures`, swipe up from the bottom edge to leave. The user needs the
+  `video` group and v4l-utils (`media-ctl`, `v4l2-ctl`).
 * Shade = control center: Wi-Fi, Bluetooth, airplane mode, settings, a
   brightness pill (drag it, relative like iOS) and the battery. The user needs
   the `rfkill` group for the radio toggles (`usermod -aG rfkill user`).

@@ -88,12 +88,16 @@ render_elements! {
     Mem=MemoryRenderBufferRenderElement<GlesRenderer>,
 }
 
+mod camera;
 mod ui;
 
 const SCALE: i32 = 3;
 const KEY_POWER: u32 = 116;
 const EDGE: f64 = 40.0; // logical px at the top that start the shade
 const FLICK: f64 = 600.0; // logical px/s
+/// camera screen: preview below the bar, shutter centred under it (logical)
+const CAM_PREVIEW_H: f64 = ui::W * camera::PH as f64 / camera::PW as f64;
+const SHUTTER: (f64, f64, f64) = (ui::W / 2.0, ui::BAR + CAM_PREVIEW_H + (ui::H - ui::BAR - CAM_PREVIEW_H) / 2.0, 36.0);
 
 struct Anim {
     from: f64,
@@ -187,6 +191,11 @@ struct State {
     ctl_state: ([bool; 4], Option<(u32, bool)>),
     bright: f64,
     shot: bool,
+
+    cam: Option<(camera::Camera, smithay::reexports::calloop::RegistrationToken)>,
+    cam_buf: MemoryRenderBuffer,
+    shutter_buf: MemoryRenderBuffer,
+    cam_bg: Id,
 }
 
 impl State {
@@ -232,7 +241,18 @@ impl State {
             elems.extend(tex(r, (0.0, y), &self.shade_buf, None));
         }
         elems.extend(tex(r, (0.0, 0.0), &self.bar_buf, None));
-        if self.current.is_some() {
+        if self.cam.is_some() {
+            let s = SCALE as f64;
+            let (cx, cy, r) = SHUTTER;
+            elems.extend(tex(&mut self.renderer, ((cx - r) * s, (cy - r) * s), &self.shutter_buf, None));
+            let size = Size::from((ui::W as i32, CAM_PREVIEW_H.round() as i32));
+            match MemoryRenderBufferRenderElement::from_buffer(&mut self.renderer, (0.0, ui::BAR * s), &self.cam_buf, None, None, Some(size), Kind::Unspecified) {
+                Ok(e) => elems.push(Elem::Mem(e)),
+                Err(e) => eprintln!("camera texture: {e:?}"),
+            }
+            let all = Rectangle::<i32, Physical>::from_size((self.size.w * SCALE, self.size.h * SCALE).into());
+            elems.push(Elem::Solid(SolidColorRenderElement::new(self.cam_bg.clone(), all, CommitCounter::default(), [0.0, 0.0, 0.0, 1.0], Kind::Unspecified)));
+        } else if self.current.is_some() {
             let bar = Rectangle::<i32, Physical>::from_size((self.size.w * SCALE, ui::BAR as i32 * SCALE).into());
             elems.push(Elem::Solid(SolidColorRenderElement::new(
                 self.bar_id.clone(),
@@ -332,7 +352,57 @@ impl State {
         self.schedule();
     }
 
+    fn open_camera(&mut self) {
+        if self.cam.is_some() {
+            return;
+        }
+        match camera::start() {
+            Ok((cam, rx)) => {
+                let token = self
+                    .lh
+                    .insert_source(rx, |ev, _, s| {
+                        if let smithay::reexports::calloop::channel::Event::Msg(px) = ev {
+                            let mut ctx = s.cam_buf.render();
+                            let _ = ctx.draw(|b| {
+                                b.copy_from_slice(&px);
+                                Ok::<_, ()>(vec![Rectangle::from_size((camera::PW, camera::PH).into())])
+                            });
+                            drop(ctx);
+                            s.schedule();
+                        }
+                    })
+                    .unwrap();
+                self.show(None);
+                self.cam = Some((cam, token));
+                self.schedule();
+            }
+            Err(e) => eprintln!("camera: {e}"),
+        }
+    }
+
+    fn close_camera(&mut self) {
+        if let Some((cam, token)) = self.cam.take() {
+            drop(cam);
+            self.lh.remove(token);
+        }
+    }
+
+    fn camera_tap(&mut self, x: f64, y: f64) {
+        let Some((cam, _)) = &self.cam else { return };
+        let (cx, cy, r) = SHUTTER;
+        let cmd = if (x - cx).hypot(y - cy) < r + 12.0 {
+            let dir = format!("{}/Pictures", std::env::var("HOME").unwrap_or("/tmp".into()));
+            let _ = std::fs::create_dir_all(&dir);
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+            camera::Cmd::Shoot(format!("{dir}/IMG_{t}.png"))
+        } else {
+            camera::Cmd::Focus
+        };
+        let _ = cam.cmd.send(cmd);
+    }
+
     fn show(&mut self, w: Option<Window>) {
+        self.close_camera();
         if let Some(old) = self.current.take() {
             self.space.unmap_elem(&old);
         }
@@ -348,6 +418,9 @@ impl State {
 
     fn open_app(&mut self, i: usize) {
         eprintln!("open {}", self.apps[i].id);
+        if self.apps[i].id == ui::CAMERA {
+            return self.open_camera();
+        }
         let id = self.apps[i].id.to_lowercase();
         let running = self.windows.iter().find(|w| {
             let tl = w.toplevel().unwrap();
@@ -445,6 +518,8 @@ impl State {
             if let Some(ui::Ctl::Toggle(i)) = ui::ctl_hit(x, y) {
                 self.toggle(i);
             }
+        } else if self.cam.is_some() {
+            self.camera_tap(x, y);
         } else if self.current.is_none() {
             if let Some(ui::Hit::App(i)) = ui::hit(&self.apps, x, y) {
                 self.open_app(i);
@@ -504,7 +579,7 @@ impl State {
                     self.drag = Some(Drag { slot, samples: vec![(Instant::now(), pos.y)] });
                     return;
                 }
-                let home_swipe = self.current.is_some() && pos.y > size.h as f64 - 24.0;
+                let home_swipe = (self.current.is_some() || self.cam.is_some()) && pos.y > size.h as f64 - 24.0;
                 if self.press.is_none() && (home_swipe || self.current.is_none()) {
                     let kind = if home_swipe { PressKind::HomeSwipe } else { PressKind::Tap };
                     self.press = Some(Press { slot, from: pos, to: pos, kind });
@@ -891,6 +966,10 @@ fn main() {
         ctl_state: ([false; 4], None),
         bright: ui::brightness(),
         shot: false,
+        cam: None,
+        cam_buf: MemoryRenderBuffer::new(Fourcc::Abgr8888, (camera::PW, camera::PH), 1, Transform::Normal, None),
+        shutter_buf: buffer(ui::rasterize(&ui::shutter_svg(), SHUTTER.2 * 2.0, SHUTTER.2 * 2.0, SCALE as f32), SCALE),
+        cam_bg: Id::new(),
         apps,
         windows: Vec::new(),
         current: None,

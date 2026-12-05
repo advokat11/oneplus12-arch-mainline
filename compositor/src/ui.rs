@@ -15,8 +15,11 @@ const TILE: f64 = 64.0;
 const DOCK_H: f64 = 92.0;
 const DOCK_Y: f64 = H - 18.0 - DOCK_H;
 /// Installed but useless here: they need a running server, missing Qt, or X11.
-const HIDE: [&str; 4] = ["footclient", "foot-server", "cmake-gui", "lstopo"];
+const HIDE: [&str; 6] = ["footclient", "foot-server", "cmake-gui", "lstopo", "qv4l2", "qvidcap"];
 const DOCK: [&str; 4] = ["org.gnome.Calls", "sm.puri.Chatty", "glass-settings", "foot"];
+
+/// id of the built-in camera, shown when the camera pipeline exists
+pub const CAMERA: &str = "glass-camera";
 
 pub struct App {
     pub id: String,
@@ -48,8 +51,16 @@ pub fn apps() -> Vec<App> {
             }
         }
     }
+    if Path::new("/dev/media0").exists() {
+        v.push(App { id: CAMERA.into(), name: "Камера".into(), icon: Some("accessories-camera".into()), exec: String::new() });
+    }
     v.sort_by_key(|a| a.name.to_lowercase());
     v
+}
+
+/// Shutter button: white disc in a ring, 72 x 72 logical.
+pub fn shutter_svg() -> String {
+    r##"<circle cx="36" cy="36" r="33" fill="none" stroke="#fff" stroke-width="4"/><circle cx="36" cy="36" r="27" fill="#fff"/>"##.into()
 }
 
 fn parse_desktop(id: &str, text: &str) -> Option<App> {
