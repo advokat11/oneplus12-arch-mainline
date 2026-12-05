@@ -18,8 +18,9 @@ Goal: an Omarchy-like Hyprland desktop on the phone.
 | Battery / charger reporting (pmic-glink battmgr) | works |
 | Wi-Fi (WCN7850, ath12k, iwd) | works (default Qualcomm MAC, no regdb yet) |
 | Display (msm DRM, DSC command mode panel through Pixelworks Iris 7 in analog bypass) | works, console on the panel |
-| GPU (Adreno 750) | firmware loads, mesa not tested yet |
+| GPU (Adreno 750) | works (mesa freedreno, Hyprland renders on it) |
 | Touch (Synaptics S3910, SPI) | not yet |
+| Phone shell (`shell/`, Rust + GTK4 on Hyprland 0.57) | works (cover, home, dock, control center, switcher) |
 | Bluetooth (WCN7850 UART) | not yet (no reply from the chip) |
 | Audio, keys (gpio-keys EPERM), cameras, modem, sensors | not yet |
 
@@ -40,6 +41,7 @@ build/    mkwaffle.py   generates sm8650-oneplus-waffle.dts from caihong
           f2fs_shrink.c online F2FS_IOC_RESIZE_FS, used to shrink userdata
 rootfs/   chroot-setup.sh  Arch setup (users, SSH keys, USB gadget, networkd, remoteprocs)
           enter-chroot.sh / fix-fw.sh  run from Android root while installing
+shell/    glass-shell: phone shell in Rust (GTK4 + gtk4-layer-shell), hyprland.lua, install.sh
 tools/    flash-slot-b.ps1, back-to-android.ps1, tn.ps1 (one-shot telnet client)
 ```
 
@@ -70,6 +72,26 @@ tools\back-to-android.ps1     # fastboot --set-active=a
 ```
 
 From a running Arch system: `systemctl reboot --reboot-argument=bootloader`.
+
+## Phone shell
+
+`shell/` is glass-shell, a small Rust phone shell for Hyprland in a translucent
+"liquid glass" style: cover screen with clock, paged home screen and dock built
+from the installed `.desktop` files, a home bar (short swipe up: home, long
+swipe up: app switcher), a pull-down control center (Wi-Fi, Bluetooth, airplane
+mode, rotation, brightness, battery) and a glass transparency slider from clear
+to frosted. Blur is real: GTK 4.24 `backdrop-filter` hands Hyprland the blur
+regions through ext-background-effect. The cover screen is not a lock: it has
+no authentication.
+
+```sh
+cd shell && ./install.sh          # on the phone, as your user
+LIBSEAT_BACKEND=seatd setsid Hyprland >/tmp/hypr.log 2>&1 &
+glass-shell cover|home|control|switcher   # drive it from a shell or keybind
+```
+
+Hyprland 0.57 uses a Lua config (`hyprland.lua`) and Lua dispatchers
+(`hyprctl dispatch 'hl.dsp.focus({ workspace = 1 })'`).
 
 ## Notes and gotchas
 

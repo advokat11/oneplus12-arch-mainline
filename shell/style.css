@@ -1,0 +1,91 @@
+/* @glass and @glassedge are defined at runtime by the transparency slider */
+
+window { background: transparent; }
+* { color: white; font-family: "Inter", "Noto Sans", sans-serif; }
+
+.wallpaper {
+  background-color: #0d1033;
+  background-image:
+    radial-gradient(circle 300px at 12% 14%, alpha(#ff7a45, 0.95), transparent),
+    radial-gradient(circle 340px at 100% 40%, alpha(#7c4dff, 0.9), transparent),
+    radial-gradient(circle 320px at 0% 80%, alpha(#00bfb3, 0.85), transparent),
+    radial-gradient(circle 300px at 90% 100%, alpha(#ff3d8b, 0.85), transparent),
+    linear-gradient(165deg, #1d2266, #080a20);
+}
+
+.glass {
+  background-color: @glass;
+  border: 1px solid @glassedge;
+  border-radius: 30px;
+  box-shadow: inset 0 1px 0 alpha(white, 0.35), 0 10px 30px alpha(black, 0.25);
+  backdrop-filter: blur(24px);
+}
+
+/* ---- home ---- */
+.home { padding: 12px 10px 6px; }
+.page { margin-top: 18px; }
+button.app, button.app:hover, button.app:active {
+  background: none; border: none; box-shadow: none; padding: 0; outline: none;
+}
+.icon {
+  min-width: 64px; min-height: 64px; border-radius: 19px;
+  background-image: linear-gradient(160deg, alpha(white, 0.50), alpha(white, 0.14));
+  border: 1px solid alpha(white, 0.55);
+  box-shadow: inset 0 1px 0 alpha(white, 0.8), 0 5px 14px alpha(black, 0.28);
+  transition: transform 120ms ease-out;
+}
+button.app:active .icon { transform: scale(0.9); }
+.app-label { font-size: 11px; font-weight: 500; text-shadow: 0 1px 3px alpha(black, 0.55); }
+.dots { margin-bottom: 4px; }
+.dot { min-width: 7px; min-height: 7px; border-radius: 4px; background: alpha(white, 0.35); }
+.dot.active { background: white; }
+.dock { padding: 14px 12px; border-radius: 36px; }
+
+/* ---- bars ---- */
+.bar { min-height: 38px; padding: 0 28px; }
+.bar-time { font-size: 16px; font-weight: 700; }
+.bar-pct { font-size: 12px; font-weight: 700; }
+levelbar.batt trough { min-width: 26px; min-height: 12px; padding: 1px; border-radius: 4px;
+  background: none; border: 1px solid alpha(white, 0.55); box-shadow: none; }
+levelbar.batt block.filled { background: white; border-radius: 2px; border: none; }
+levelbar.batt block.empty { background: none; border: none; }
+levelbar.batt.charging block.filled { background: #39d98a; }
+levelbar.batt.low block.filled { background: #ff5a4f; }
+.homebar { min-height: 26px; }
+.homebar-pill { min-width: 136px; min-height: 5px; border-radius: 3px; background: alpha(white, 0.9); }
+
+/* ---- cover ---- */
+.cover { padding: 70px 0 48px; }
+.cover-date { font-size: 19px; font-weight: 600; text-shadow: 0 1px 6px alpha(black, 0.3); }
+.cover-time { font-size: 104px; font-weight: 800; letter-spacing: -3px;
+  color: alpha(white, 0.92); text-shadow: 0 2px 18px alpha(black, 0.25); }
+.cover-hint { font-size: 14px; color: alpha(white, 0.75); }
+
+/* ---- sheets ---- */
+.dim { background: alpha(black, 0.30); backdrop-filter: blur(24px); }
+.panel { margin-top: 64px; }
+.tile { padding: 14px; min-width: 76px; min-height: 76px; }
+.tile.wide { padding: 14px 20px; }
+.tile-big { font-size: 30px; font-weight: 700; }
+.tile-sub { font-size: 13px; color: alpha(white, 0.75); }
+
+button.round {
+  min-width: 60px; min-height: 60px; border-radius: 30px; padding: 0;
+  background: alpha(white, 0.18); border: none; box-shadow: none;
+}
+button.round:checked { background: #3478f6; }
+
+scale.pill { padding: 0; margin: 0; }
+scale.pill trough {
+  min-width: 76px; border-radius: 30px; padding: 0;
+  background-color: @glass; border: 1px solid @glassedge;
+}
+scale.pill highlight { margin: 0; min-width: 0; min-height: 0; border-radius: 0 0 30px 30px; background: alpha(white, 0.92); border: none; }
+scale.pill slider { min-width: 0; min-height: 0; margin: 0; padding: 0;
+  background: none; border: none; box-shadow: none; opacity: 0; }
+.pill-icon { color: #3a3a44; margin-bottom: 18px; }
+
+.cards { padding: 0 40px; min-height: 480px; }
+.card { min-width: 230px; min-height: 460px; padding: 16px; border-radius: 34px; }
+.card-title { font-size: 14px; font-weight: 600; }
+.empty { font-size: 17px; color: alpha(white, 0.8); }
