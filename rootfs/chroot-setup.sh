@@ -107,6 +107,15 @@ PoolSize=8
 EmitDNS=no
 EmitRouter=no
 EOF
+cat > /etc/systemd/network/20-wlan.network <<'EOF'
+[Match]
+Name=wlan0
+[Network]
+DHCP=yes
+IgnoreCarrierLoss=3s
+[DHCPv4]
+RouteMetric=600
+EOF
 systemctl enable remoteproc-start.service usb-gadget.service systemd-networkd.service sshd.service
 systemctl enable systemd-resolved.service iwd.service 2>/dev/null || true
 ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
