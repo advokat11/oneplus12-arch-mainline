@@ -23,7 +23,7 @@ Goal: an Omarchy-like Hyprland desktop on the phone.
 | Compositor (`compositor/`, Rust on Smithay, draws the shell itself) | early: home screen, status bar, dock, app launch, shade at ~116 fps |
 | Old phone shell (`shell/`, Rust + GTK4 on Hyprland 0.57) | works (cover, home, dock, control center, switcher, power menu, settings), being replaced |
 | Bluetooth (WCN7850 UART) | not yet (no reply from the chip) |
-| Main camera (Sony LYT-808, C-PHY 3 trios on CSIPHY1) | raw frames: 2048x1152 RAW10 at 240 fps through CAMSS (no AE/AWB, no ISP yet) |
+| Main camera (Sony LYT-808, C-PHY 3 trios on CSIPHY1) | photos: 2048x1152 RAW10, exposure/gain controls, AK7316 focus, `tools/camshot.py` (no ISP, no OIS yet) |
 | Other cameras (IMX581 wide, OV64B40 tele, IMX615 front) | not yet |
 | Audio, keys (gpio-keys EPERM), modem, sensors | not yet |
 
@@ -51,6 +51,7 @@ compositor/ glass: phone compositor in Rust on Smithay (DRM/GBM/GLES, libinput t
 shell/    glass-shell: older phone shell in Rust (GTK4 + gtk4-layer-shell), hyprland.lua, install.sh
 tools/    flash-slot-b.ps1, back-to-android.ps1, tn.ps1 (one-shot telnet client)
           lyt808-fw.py  builds the camera's register file from your own odm partition
+          camshot.py    takes a photo: crude AE, contrast AF, PNG (numpy, v4l-utils)
 ```
 
 Nothing here contains firmware or device dumps. Firmware (ADSP/CDSP, Adreno,
@@ -160,8 +161,16 @@ v4l2-ctl -d /dev/video0 --set-fmt-video=width=2048,height=1152,pixelformat=pRAA 
 ```
 
 The sensor's colour bar test pattern (`0x0601 = 2`) comes through bit exact,
-Bayer order RGGB. Exposure and gain are still the table defaults: no
-controls, no AE/AWB, no focus (AK7316) or OIS yet.
+Bayer order RGGB. The table runs 240 fps (1212 lines); `vertical_blanking`
+stretches the frame for longer exposures, `exposure` is in lines (3.44 us),
+`analogue_gain` is the Sony code (16384 - 16384 / gain, up to 16x) and
+`digital_gain` is 8.8 fixed point. The AK7316 focus motor has the AK7375
+register map and runs on the `ak7375` driver (`focus_absolute`, 0-4095); it
+sits on L5M, which the stock DT runs at 3.0 V.
+
+`tools/camshot.py out.png` sets the pipeline up at 30 fps, meters, sweeps
+focus over the centre of the frame and writes a half resolution PNG with
+grey-world white balance. No ISP, OIS (DW9828) or flash yet.
 
 ## Notes and gotchas
 

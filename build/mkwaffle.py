@@ -155,6 +155,12 @@ s += """
 	regulator-max-microvolt = <1800000>;
 };
 
+/* AF VCM supply (stock cam_vaf): L5M at 3.0 V, unused elsewhere */
+&vreg_l5m_1p8 {
+	regulator-min-microvolt = <3000000>;
+	regulator-max-microvolt = <3000000>;
+};
+
 &cci0 {
 	status = "okay";
 };
@@ -173,6 +179,9 @@ s += """
 		vana-supply = <&vreg_l6m_2p8>;
 		vana2-supply = <&vreg_l3m_2p8>;
 		vdig-supply = <&vreg_l1m_1p1>;
+		lens-focus = <&lyt808_af>;
+		orientation = <1>; /* back */
+		rotation = <90>;
 
 		port {
 			lyt808_ep: endpoint {
@@ -183,6 +192,14 @@ s += """
 				remote-endpoint = <&csiphy1_ep>;
 			};
 		};
+	};
+
+	/* AK7316 VCM: same register map as the AK7375 */
+	lyt808_af: camera-lens@c {
+		compatible = "asahi-kasei,ak7316";
+		reg = <0x0c>;
+		vdd-supply = <&vreg_l5m_1p8>;
+		vio-supply = <&vreg_l3n_1p8>;
 	};
 };
 

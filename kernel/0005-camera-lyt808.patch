@@ -28,12 +28,24 @@ index d04bd5724..006dd5a74 100644
  obj-$(CONFIG_VIDEO_IMX208) += imx208.o
  obj-$(CONFIG_VIDEO_IMX214) += imx214.o
  obj-$(CONFIG_VIDEO_IMX219) += imx219.o
+diff --git a/drivers/media/i2c/ak7375.c b/drivers/media/i2c/ak7375.c
+index 9a2432cea..31b7d217c 100644
+--- a/drivers/media/i2c/ak7375.c
++++ b/drivers/media/i2c/ak7375.c
+@@ -329,6 +329,7 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
+ }
+ 
+ static const struct of_device_id ak7375_of_table[] = {
++	{ .compatible = "asahi-kasei,ak7316", .data = &ak7375_cdef, },
+ 	{ .compatible = "asahi-kasei,ak7345", .data = &ak7345_cdef, },
+ 	{ .compatible = "asahi-kasei,ak7375", .data = &ak7375_cdef, },
+ 	{ /* sentinel */ }
 diff --git a/drivers/media/i2c/lyt808.c b/drivers/media/i2c/lyt808.c
 new file mode 100644
-index 000000000..8d5e5f121
+index 000000000..32d4149cb
 --- /dev/null
 +++ b/drivers/media/i2c/lyt808.c
-@@ -0,0 +1,379 @@
+@@ -0,0 +1,448 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Sony LYT-808 image sensor (OnePlus 12 main camera), MIPI C-PHY, 3 trios.
@@ -59,6 +71,16 @@ index 000000000..8d5e5f121
 +#define LYT808_REG_ID		CCI_REG16(0x0016)
 +#define LYT808_ID		0x9186
 +#define LYT808_REG_MODE_SELECT	CCI_REG8(0x0100)
++#define LYT808_REG_FLL		CCI_REG16(0x0340)
++#define LYT808_REG_EXPOSURE	CCI_REG16(0x0202)
++#define LYT808_REG_AGAIN	CCI_REG16(0x0204)
++#define LYT808_REG_DGAIN	CCI_REG16(0x020e)
++
++#define LYT808_VBLANK_MIN	60	/* the table's 1212 lines: 240 fps */
++#define LYT808_EXPOSURE_MARGIN	48
++/* line time 3.439 us (measured 239.9 fps at 1212 lines) at the C-PHY pixel rate */
++#define LYT808_HBLANK		1401
++#define LYT808_AGAIN_MAX	15360	/* 16384 - 16384 / gain: 16x */
 +
 +#define LYT808_WIDTH		2048
 +#define LYT808_HEIGHT		1152
@@ -79,6 +101,7 @@ index 000000000..8d5e5f121
 +	struct gpio_desc *reset;
 +	struct regulator_bulk_data supplies[ARRAY_SIZE(lyt808_supplies)];
 +	struct v4l2_ctrl_handler ctrls;
++	struct v4l2_ctrl *exposure;
 +	s64 link_freq;
 +};
 +
@@ -167,6 +190,8 @@ index 000000000..8d5e5f121
 +	if (ret)
 +		return ret;
 +	ret = lyt808_write_tables(s);
++	if (!ret)
++		ret = __v4l2_ctrl_handler_setup(&s->ctrls);
 +	if (!ret)
 +		ret = cci_write(s->regmap, LYT808_REG_MODE_SELECT, 1, NULL);
 +	if (ret)
@@ -259,19 +284,75 @@ index 000000000..8d5e5f121
 +	.init_state = lyt808_init_state,
 +};
 +
++static int lyt808_set_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct lyt808 *s = container_of(ctrl->handler, struct lyt808, ctrls);
++	int ret = 0;
++
++	if (ctrl->id == V4L2_CID_VBLANK) {
++		int max = LYT808_HEIGHT + ctrl->val - LYT808_EXPOSURE_MARGIN;
++
++		__v4l2_ctrl_modify_range(s->exposure, s->exposure->minimum, max,
++					 1, min(s->exposure->default_value, (s64)max));
++	}
++	/* written at stream start by __v4l2_ctrl_handler_setup() */
++	if (!pm_runtime_get_if_in_use(s->dev))
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_VBLANK:
++		cci_write(s->regmap, LYT808_REG_FLL, LYT808_HEIGHT + ctrl->val, &ret);
++		break;
++	case V4L2_CID_EXPOSURE:
++		cci_write(s->regmap, LYT808_REG_EXPOSURE, ctrl->val, &ret);
++		break;
++	case V4L2_CID_ANALOGUE_GAIN:
++		cci_write(s->regmap, LYT808_REG_AGAIN, ctrl->val, &ret);
++		break;
++	case V4L2_CID_DIGITAL_GAIN:
++		cci_write(s->regmap, LYT808_REG_DGAIN, ctrl->val, &ret);
++		break;
++	}
++	pm_runtime_put(s->dev);
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops lyt808_ctrl_ops = {
++	.s_ctrl = lyt808_set_ctrl,
++};
++
 +/* C-PHY: link_freq is half the symbol rate, 16 bits per 7 symbols */
 +static int lyt808_init_controls(struct lyt808 *s)
 +{
++	const struct v4l2_ctrl_ops *ops = &lyt808_ctrl_ops;
 +	struct v4l2_ctrl_handler *h = &s->ctrls;
 +	u64 pixel_rate = div_u64(s->link_freq * 2 * LYT808_TRIOS * 16, 7 * 10);
++	struct v4l2_fwnode_device_properties props;
 +	struct v4l2_ctrl *c;
++	int ret;
 +
-+	v4l2_ctrl_handler_init(h, 2);
++	v4l2_ctrl_handler_init(h, 10);
 +	c = v4l2_ctrl_new_int_menu(h, NULL, V4L2_CID_LINK_FREQ, 0, 0, &s->link_freq);
 +	if (c)
 +		c->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 +	v4l2_ctrl_new_std(h, NULL, V4L2_CID_PIXEL_RATE, pixel_rate, pixel_rate, 1,
 +			  pixel_rate);
++	c = v4l2_ctrl_new_std(h, NULL, V4L2_CID_HBLANK, LYT808_HBLANK, LYT808_HBLANK, 1,
++			      LYT808_HBLANK);
++	if (c)
++		c->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++	v4l2_ctrl_new_std(h, ops, V4L2_CID_VBLANK, LYT808_VBLANK_MIN,
++			  0xffff - LYT808_HEIGHT, 1, LYT808_VBLANK_MIN);
++	s->exposure = v4l2_ctrl_new_std(h, ops, V4L2_CID_EXPOSURE, 8,
++					LYT808_HEIGHT + LYT808_VBLANK_MIN - LYT808_EXPOSURE_MARGIN,
++					1, 1000);
++	v4l2_ctrl_new_std(h, ops, V4L2_CID_ANALOGUE_GAIN, 0, LYT808_AGAIN_MAX, 1, 0);
++	v4l2_ctrl_new_std(h, ops, V4L2_CID_DIGITAL_GAIN, 0x100, 0xfff, 1, 0x100);
++
++	ret = v4l2_fwnode_device_parse(s->dev, &props);
++	if (ret)
++		return ret;
++	v4l2_ctrl_new_fwnode_properties(h, ops, &props);
 +	if (h->error)
 +		return h->error;
 +	s->sd.ctrl_handler = h;
