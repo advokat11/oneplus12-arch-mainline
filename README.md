@@ -19,7 +19,7 @@ Goal: an Omarchy-like Hyprland desktop on the phone.
 | Wi-Fi (WCN7850, ath12k, iwd) | works (default Qualcomm MAC, no regdb yet) |
 | Display (msm DRM, DSC command mode panel through Pixelworks Iris 7 in analog bypass) | works, console on the panel |
 | GPU (Adreno 750) | works (mesa freedreno, Hyprland renders on it) |
-| Touch (Synaptics S3910, SPI) | not yet |
+| Touch (Synaptics S3910, SPI) | works (new `synaptics_tcm_spi` driver, TouchComm v1) |
 | Phone shell (`shell/`, Rust + GTK4 on Hyprland 0.57) | works (cover, home, dock, control center, switcher) |
 | Bluetooth (WCN7850 UART) | not yet (no reply from the chip) |
 | Audio, keys (gpio-keys EPERM), cameras, modem, sensors | not yet |
@@ -31,6 +31,7 @@ kernel/   patches against v7.3-rc7 (git format-patch) and waffle_defconfig
             0001-caihong-dt  OnePlus Pad 2 (caihong) DT from the pmOS port
             0002-sm8650-soc  SM8650 SoC patches from the same port (panel patches skipped)
             0003-waffle      OnePlus 12 DT (generated) + panel-oneplus-waffle driver
+            0004-touch       synaptics_tcm_spi driver + S3910 node on SPI4
 build/    mkwaffle.py   generates sm8650-oneplus-waffle.dts from caihong
           mkpanel.py    turns the lmdpdg-generated driver into panel-oneplus-waffle.c
           mkimages.sh   builds boot / init_boot / vendor_boot / dtbo images
@@ -107,6 +108,9 @@ Hyprland 0.57 uses a Lua config (`hyprland.lua`) and Lua dispatchers
   missing from the Pad 2 DT.
 * systemd-networkd persists DHCP server leases: give the NCM gadget fixed MACs
   or the one-address pool runs dry on the next boot.
+* Linux never marks slot B as successfully booted, so every boot spends one
+  of the bootloader's 7 retries; when they run out ABL falls back to Android.
+  `fastboot --set-active=b` resets the counter.
 * FBE / metadata-encrypted `/data` cannot be decrypted from mainline; the Linux
   rootfs is a separate partition carved out of userdata.
 

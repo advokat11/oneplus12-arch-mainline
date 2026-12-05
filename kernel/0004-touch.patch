@@ -1,0 +1,624 @@
+From e9f149a08c2f6303f7486f0a4d8b2b37c4212e72 Mon Sep 17 00:00:00 2001
+From: advokat11 <59486045+advokat11@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:37:48 +0000
+Subject: [PATCH] Input: add Synaptics TouchComm v1 SPI touchscreen driver;
+ waffle: enable S3910 touch
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm8650-oneplus-waffle.dts   |  27 +
+ drivers/input/touchscreen/Kconfig             |   8 +
+ drivers/input/touchscreen/Makefile            |   1 +
+ drivers/input/touchscreen/synaptics_tcm_spi.c | 537 ++++++++++++++++++
+ 4 files changed, 573 insertions(+)
+ create mode 100644 drivers/input/touchscreen/synaptics_tcm_spi.c
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8650-oneplus-waffle.dts b/arch/arm64/boot/dts/qcom/sm8650-oneplus-waffle.dts
+index 7261670bf..4d7511d02 100644
+--- a/arch/arm64/boot/dts/qcom/sm8650-oneplus-waffle.dts
++++ b/arch/arm64/boot/dts/qcom/sm8650-oneplus-waffle.dts
+@@ -849,3 +849,30 @@ &pcie0 {
+ &{/wcn7850-pmu} {
+ 	clocks = <&rpmhcc RPMH_RF_CLK1>;
+ };
++
++/* Touch: Synaptics S3910 (TouchComm v1) on QUP SPI4, as on stock: irq 162,
++ * reset 161, 2.8 V avdd enable 108, vdd from L4B 1.8 V. */
++&apps_rsc {
++	regulators-0 {
++		vreg_l4b_1p8: ldo4 {
++			regulator-name = "vreg_l4b_1p8";
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++	};
++};
++
++&spi4 {
++	status = "okay";
++
++	touchscreen@0 {
++		compatible = "syna,s3910";
++		reg = <0>;
++		spi-max-frequency = <19000000>;
++		interrupts-extended = <&tlmm 162 IRQ_TYPE_LEVEL_LOW>;
++		reset-gpios = <&tlmm 161 GPIO_ACTIVE_LOW>;
++		avdd-gpios = <&tlmm 108 GPIO_ACTIVE_HIGH>;
++		vdd-supply = <&vreg_l4b_1p8>;
++	};
++};
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index c8bba7c1b..87a1ccdcc 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -852,6 +852,14 @@ config TOUCHSCREEN_TOUCHWIN
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called touchwin.
+ 
++config TOUCHSCREEN_SYNAPTICS_TCM_SPI
++	tristate "Synaptics TouchComm SPI touchscreens"
++	depends on SPI
++	select CRC_ITU_T
++	help
++	  Say Y here for Synaptics TouchComm v1 touchscreens on SPI,
++	  such as the S3910 in the OnePlus 12.
++
+ config TOUCHSCREEN_TI_AM335X_TSC
+ 	tristate "TI Touchscreen Interface"
+ 	depends on MFD_TI_AM335X_TSCADC
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+index 4fd733a3a..bd13e00ae 100644
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -120,3 +120,4 @@ obj-$(CONFIG_TOUCHSCREEN_IQS7211)	+= iqs7211.o
+ obj-$(CONFIG_TOUCHSCREEN_ZINITIX)	+= zinitix.o
+ obj-$(CONFIG_TOUCHSCREEN_HIMAX_HX83112B)	+= himax_hx83112b.o
+ obj-$(CONFIG_TOUCHSCREEN_NOVATEK_NT36532)	+= novatek_nt36532_ts.o
++obj-$(CONFIG_TOUCHSCREEN_SYNAPTICS_TCM_SPI)	+= synaptics_tcm_spi.o
+diff --git a/drivers/input/touchscreen/synaptics_tcm_spi.c b/drivers/input/touchscreen/synaptics_tcm_spi.c
+new file mode 100644
+index 000000000..17834965e
+--- /dev/null
++++ b/drivers/input/touchscreen/synaptics_tcm_spi.c
+@@ -0,0 +1,537 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Synaptics TouchComm v1 touchscreens on SPI (S3910 in the OnePlus 12).
++ *
++ * Protocol notes taken from the GPL TouchComm library Synaptics ships in
++ * vendor kernels (synaptics_touchcom_core_v1.c):
++ *  - a read clocks out 0xff; every message starts with a 4 byte header
++ *    { 0xa5, status/report code, length (le16) }
++ *  - the payload is fetched with a second read that returns
++ *    { 0xa5, 0x03 (continued read), payload..., 0x5a [crc16 le, rc, 0x5a] }
++ *  - commands are { cmd, length (le16), payload..., [crc16 le] } where the
++ *    crc is CRC-ITU-T seeded with 0xffff, only if the firmware appends crcs
++ *  - touch reports are bit-packed as described by the touch report config
++ *    the firmware hands out (command 0x27)
++ */
++
++#include <linux/crc-itu-t.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/input.h>
++#include <linux/input/mt.h>
++#include <linux/input/touchscreen.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/regulator/consumer.h>
++#include <linux/spi/spi.h>
++#include <linux/unaligned.h>
++
++#define TCM_MARKER			0xa5
++#define TCM_PADDING			0x5a
++
++#define CMD_IDENTIFY			0x02
++#define CMD_RESET			0x04
++#define CMD_ENABLE_REPORT		0x05
++#define CMD_RUN_APPLICATION_FW		0x14
++#define CMD_GET_APPLICATION_INFO	0x20
++#define CMD_GET_TOUCH_REPORT_CONFIG	0x25
++
++#define STATUS_IDLE			0x00
++#define STATUS_OK			0x01
++#define STATUS_CONTINUED_READ		0x03
++#define REPORT_IDENTIFY			0x10
++#define REPORT_TOUCH			0x11
++
++#define MODE_APPLICATION		0x01
++
++/* touch report config entity codes */
++#define TR_END				0x00
++#define TR_FOREACH_ACTIVE_OBJECT	0x01
++#define TR_FOREACH_OBJECT		0x02
++#define TR_FOREACH_END			0x03
++#define TR_PAD_TO_NEXT_BYTE		0x04
++#define TR_OBJECT_INDEX			0x06
++#define TR_OBJECT_CLASSIFICATION	0x07
++#define TR_OBJECT_X			0x08
++#define TR_OBJECT_Y			0x09
++#define TR_OBJECT_Z			0x0a
++#define TR_OBJECT_X_WIDTH		0x0b
++#define TR_OBJECT_Y_WIDTH		0x0c
++#define TR_NUM_OF_ACTIVE_OBJECTS	0x18
++
++/* object classification */
++#define OBJ_NONE			0
++#define OBJ_FINGER			1
++#define OBJ_GLOVED			2
++
++#define TCM_BUF_SIZE			4096
++#define TCM_MAX_OBJECTS			10
++
++struct tcm_object {
++	u8 status;
++	u16 x, y;
++	u8 z, wx, wy;
++};
++
++struct tcm {
++	struct spi_device *spi;
++	struct input_dev *input;
++	struct touchscreen_properties props;
++	struct gpio_desc *reset_gpio;
++	struct gpio_desc *avdd_gpio;
++	struct regulator *vdd;
++
++	bool has_crc;
++	bool has_rc;
++	u16 max_x, max_y;
++	u8 max_objects;
++	u8 config[256];
++	unsigned int config_len;
++
++	/* last message read */
++	u8 code;
++	u16 len;
++	u8 *payload;
++
++	u8 *tx;
++	u8 *rx;
++	struct tcm_object obj[TCM_MAX_OBJECTS];
++};
++
++static int tcm_spi_read(struct tcm *tcm, unsigned int len)
++{
++	struct spi_transfer xfer = {
++		.tx_buf = tcm->tx,
++		.rx_buf = tcm->rx,
++		.len = len,
++	};
++
++	memset(tcm->tx, 0xff, len);
++	return spi_sync_transfer(tcm->spi, &xfer, 1);
++}
++
++/*
++ * Read one message. On return tcm->code, tcm->len and tcm->payload describe
++ * it (payload points into tcm->rx).
++ */
++static int tcm_read_message(struct tcm *tcm)
++{
++	unsigned int extra;
++	int ret, retry;
++
++	for (retry = 0; retry < 10; retry++) {
++		ret = tcm_spi_read(tcm, 4);
++		if (ret)
++			return ret;
++		if (tcm->rx[0] == TCM_MARKER)
++			break;
++		usleep_range(500, 1000);
++	}
++	if (tcm->rx[0] != TCM_MARKER)
++		return -EIO;
++
++	tcm->code = tcm->rx[1];
++	tcm->len = get_unaligned_le16(&tcm->rx[2]);
++	tcm->payload = &tcm->rx[2];
++	if (tcm->len == 0)
++		return 0;
++
++	/* payload, EOM, then optional crc16 + rc byte and another EOM */
++	extra = tcm->len + 1;
++	if (tcm->has_crc)
++		extra += 2;
++	if (tcm->has_rc)
++		extra += 1;
++	if (tcm->has_crc || tcm->has_rc)
++		extra += 1;
++	if (extra + 2 > TCM_BUF_SIZE)
++		return -EOVERFLOW;
++
++	ret = tcm_spi_read(tcm, extra + 2);
++	if (ret)
++		return ret;
++	if (tcm->rx[0] != TCM_MARKER || tcm->rx[1] != STATUS_CONTINUED_READ) {
++		dev_err(&tcm->spi->dev, "bad continued read %02x %02x\n",
++			tcm->rx[0], tcm->rx[1]);
++		return -EIO;
++	}
++	return 0;
++}
++
++static int tcm_write_command(struct tcm *tcm, u8 cmd, const u8 *data, u16 len)
++{
++	u8 *buf = tcm->tx;
++	unsigned int size = 3 + len;
++
++	buf[0] = cmd;
++	put_unaligned_le16(len, &buf[1]);
++	if (len)
++		memcpy(&buf[3], data, len);
++	if (tcm->has_crc) {
++		put_unaligned_le16(crc_itu_t(0xffff, buf, size), &buf[size]);
++		size += 2;
++	}
++	return spi_write(tcm->spi, buf, size);
++}
++
++/*
++ * Send a command and poll for its response. Reports that arrive meanwhile
++ * are dropped, except an identify report, which answers reset and
++ * run-application-firmware.
++ */
++static int tcm_command(struct tcm *tcm, u8 cmd, const u8 *data, u16 len,
++		       unsigned int timeout_ms)
++{
++	unsigned int waited;
++	int ret;
++
++	ret = tcm_write_command(tcm, cmd, data, len);
++	if (ret)
++		return ret;
++
++	for (waited = 0; waited < timeout_ms; waited += 10) {
++		msleep(10);
++		ret = tcm_read_message(tcm);
++		if (ret)
++			continue;
++		if (tcm->code == STATUS_IDLE)
++			continue;
++		if ((cmd == CMD_RESET || cmd == CMD_RUN_APPLICATION_FW) &&
++		    tcm->code == REPORT_IDENTIFY)
++			return 0;
++		if (tcm->code >= REPORT_IDENTIFY)
++			continue;
++		if (tcm->code != STATUS_OK) {
++			dev_err(&tcm->spi->dev, "command %#x: status %#x\n",
++				cmd, tcm->code);
++			return -EIO;
++		}
++		return 0;
++	}
++	dev_err(&tcm->spi->dev, "command %#x timed out\n", cmd);
++	return -ETIMEDOUT;
++}
++
++static unsigned int tcm_bits(const u8 *buf, unsigned int size,
++			     unsigned int offset, unsigned int bits)
++{
++	unsigned int out = 0, done = 0;
++
++	if (!bits || bits > 32 || offset + bits > size * 8)
++		return 0;
++
++	while (done < bits) {
++		unsigned int shift = offset % 8;
++		unsigned int n = min(8 - shift, bits - done);
++		u8 byte = (buf[offset / 8] >> shift) & (0xff >> (8 - n));
++
++		out |= (unsigned int)byte << done;
++		done += n;
++		offset += n;
++	}
++	return out;
++}
++
++static void tcm_parse_touch(struct tcm *tcm, const u8 *rep, unsigned int size)
++{
++	unsigned int idx = 0, offset = 0, obj = 0, next = 0;
++	unsigned int objects = 0, active_objects = 0, end_of_foreach = 0;
++	bool active_only = false, have_active_count = false;
++	const u8 *cfg = tcm->config;
++	int i;
++
++	memset(tcm->obj, 0, sizeof(tcm->obj));
++
++	while (idx < tcm->config_len) {
++		u8 code = cfg[idx++];
++		unsigned int bits, val;
++
++		switch (code) {
++		case TR_END:
++			goto done;
++		case TR_FOREACH_ACTIVE_OBJECT:
++		case TR_FOREACH_OBJECT:
++			obj = 0;
++			next = idx;
++			active_only = code == TR_FOREACH_ACTIVE_OBJECT;
++			continue;
++		case TR_FOREACH_END:
++			end_of_foreach = idx;
++			obj++;
++			if (active_only) {
++				if (have_active_count) {
++					if (++objects < active_objects)
++						idx = next;
++				} else if (offset < size * 8) {
++					idx = next;
++				}
++			} else if (obj < tcm->max_objects) {
++				idx = next;
++			}
++			continue;
++		case TR_PAD_TO_NEXT_BYTE:
++			offset = round_up(offset, 8);
++			continue;
++		}
++
++		/* every other entity carries its size in bits */
++		if (idx >= tcm->config_len)
++			break;
++		bits = cfg[idx++];
++		val = tcm_bits(rep, size, offset, bits);
++		offset += bits;
++
++		switch (code) {
++		case TR_OBJECT_INDEX:
++			obj = val;
++			break;
++		case TR_NUM_OF_ACTIVE_OBJECTS:
++			active_objects = val;
++			have_active_count = true;
++			if (!val) {
++				if (!end_of_foreach)
++					goto done;
++				idx = end_of_foreach;
++			}
++			break;
++		}
++		if (obj >= TCM_MAX_OBJECTS)
++			continue;
++		switch (code) {
++		case TR_OBJECT_CLASSIFICATION:
++			tcm->obj[obj].status = val;
++			break;
++		case TR_OBJECT_X:
++			tcm->obj[obj].x = val;
++			break;
++		case TR_OBJECT_Y:
++			tcm->obj[obj].y = val;
++			break;
++		case TR_OBJECT_Z:
++			tcm->obj[obj].z = val;
++			break;
++		case TR_OBJECT_X_WIDTH:
++			tcm->obj[obj].wx = val;
++			break;
++		case TR_OBJECT_Y_WIDTH:
++			tcm->obj[obj].wy = val;
++			break;
++		}
++	}
++done:
++	for (i = 0; i < TCM_MAX_OBJECTS; i++) {
++		struct tcm_object *o = &tcm->obj[i];
++		bool down = o->status == OBJ_FINGER || o->status == OBJ_GLOVED;
++
++		input_mt_slot(tcm->input, i);
++		input_mt_report_slot_state(tcm->input, MT_TOOL_FINGER, down);
++		if (!down)
++			continue;
++		touchscreen_report_pos(tcm->input, &tcm->props, o->x, o->y, true);
++		input_report_abs(tcm->input, ABS_MT_TOUCH_MAJOR, max(o->wx, o->wy));
++		input_report_abs(tcm->input, ABS_MT_TOUCH_MINOR, min(o->wx, o->wy));
++		input_report_abs(tcm->input, ABS_MT_PRESSURE, o->z);
++	}
++	input_mt_sync_frame(tcm->input);
++	input_sync(tcm->input);
++}
++
++static irqreturn_t tcm_irq(int irq, void *data)
++{
++	struct tcm *tcm = data;
++
++	if (tcm_read_message(tcm))
++		return IRQ_HANDLED;
++	if (tcm->code == REPORT_TOUCH)
++		tcm_parse_touch(tcm, tcm->payload, tcm->len);
++	else if (tcm->code == REPORT_IDENTIFY)
++		dev_warn(&tcm->spi->dev, "controller reset itself\n");
++	return IRQ_HANDLED;
++}
++
++static void tcm_power_off(void *data)
++{
++	struct tcm *tcm = data;
++
++	gpiod_set_value_cansleep(tcm->reset_gpio, 1);
++	gpiod_set_value_cansleep(tcm->avdd_gpio, 0);
++	regulator_disable(tcm->vdd);
++}
++
++static int tcm_power_on(struct tcm *tcm)
++{
++	int ret;
++
++	ret = regulator_enable(tcm->vdd);
++	if (ret)
++		return ret;
++	gpiod_set_value_cansleep(tcm->avdd_gpio, 1);
++	msleep(200);
++	gpiod_set_value_cansleep(tcm->reset_gpio, 1);
++	msleep(10);
++	gpiod_set_value_cansleep(tcm->reset_gpio, 0);
++	msleep(80);
++	return 0;
++}
++
++static int tcm_hw_init(struct tcm *tcm)
++{
++	struct device *dev = &tcm->spi->dev;
++	u8 *p;
++	int ret, i;
++
++	/*
++	 * The identify report is the first message after reset. Read it
++	 * assuming crc + rc bytes are appended; if they read back as EOM
++	 * padding, the firmware doesn't append them.
++	 */
++	tcm->has_crc = tcm->has_rc = true;
++	for (i = 0; i < 50; i++) {
++		ret = tcm_read_message(tcm);
++		if (!ret && tcm->code == REPORT_IDENTIFY)
++			break;
++		msleep(10);
++	}
++	if (ret || tcm->code != REPORT_IDENTIFY) {
++		/* no startup report: ask for a reset */
++		tcm->has_crc = tcm->has_rc = false;
++		ret = tcm_command(tcm, CMD_RESET, NULL, 0, 1000);
++		if (ret)
++			return dev_err_probe(dev, ret, "no identify report\n");
++	} else {
++		p = tcm->payload + tcm->len;	/* EOM, crc lo, crc hi, rc */
++		tcm->has_crc = !(p[1] == TCM_PADDING && p[2] == TCM_PADDING);
++		tcm->has_rc = p[3] != TCM_PADDING;
++	}
++
++	p = tcm->payload;
++	dev_info(dev, "%.16s, TouchComm v%u, mode %#x, build %u, crc %d rc %d\n",
++		 &p[2], p[0], p[1], get_unaligned_le32(&p[18]),
++		 tcm->has_crc, tcm->has_rc);
++
++	if (p[1] != MODE_APPLICATION) {
++		ret = tcm_command(tcm, CMD_RUN_APPLICATION_FW, NULL, 0, 1000);
++		if (ret || tcm->payload[1] != MODE_APPLICATION)
++			return dev_err_probe(dev, -ENODEV,
++					     "no application firmware (mode %#x)\n",
++					     tcm->payload[1]);
++	}
++
++	ret = tcm_command(tcm, CMD_GET_APPLICATION_INFO, NULL, 0, 1000);
++	if (ret)
++		return dev_err_probe(dev, ret, "no application info\n");
++	if (tcm->len < 38)
++		return dev_err_probe(dev, -EIO, "short application info\n");
++	p = tcm->payload;
++	tcm->max_x = get_unaligned_le16(&p[32]);
++	tcm->max_y = get_unaligned_le16(&p[34]);
++	tcm->max_objects = min_t(u16, get_unaligned_le16(&p[36]), TCM_MAX_OBJECTS);
++	dev_info(dev, "app fw %u.%u status %u, %ux%u, %u objects\n",
++		 p[0], p[1], get_unaligned_le16(&p[2]), tcm->max_x, tcm->max_y,
++		 get_unaligned_le16(&p[36]));
++
++	ret = tcm_command(tcm, CMD_GET_TOUCH_REPORT_CONFIG, NULL, 0, 1000);
++	if (ret)
++		return dev_err_probe(dev, ret, "no touch report config\n");
++	tcm->config_len = min_t(unsigned int, tcm->len, sizeof(tcm->config));
++	if (!tcm->config_len)
++		return dev_err_probe(dev, -EIO, "empty touch report config\n");
++	memcpy(tcm->config, tcm->payload, tcm->config_len);
++	dev_info(dev, "touch report config: %*ph\n", tcm->config_len, tcm->config);
++
++	return 0;
++}
++
++static int tcm_probe(struct spi_device *spi)
++{
++	struct device *dev = &spi->dev;
++	struct tcm *tcm;
++	u8 report = REPORT_TOUCH;
++	int ret;
++
++	tcm = devm_kzalloc(dev, sizeof(*tcm), GFP_KERNEL);
++	if (!tcm)
++		return -ENOMEM;
++	tcm->spi = spi;
++	tcm->tx = devm_kmalloc(dev, TCM_BUF_SIZE, GFP_KERNEL | GFP_DMA);
++	tcm->rx = devm_kmalloc(dev, TCM_BUF_SIZE, GFP_KERNEL | GFP_DMA);
++	if (!tcm->tx || !tcm->rx)
++		return -ENOMEM;
++
++	spi->bits_per_word = 8;
++	ret = spi_setup(spi);
++	if (ret)
++		return ret;
++
++	tcm->vdd = devm_regulator_get(dev, "vdd");
++	if (IS_ERR(tcm->vdd))
++		return dev_err_probe(dev, PTR_ERR(tcm->vdd), "no vdd\n");
++	tcm->avdd_gpio = devm_gpiod_get_optional(dev, "avdd", GPIOD_OUT_LOW);
++	if (IS_ERR(tcm->avdd_gpio))
++		return dev_err_probe(dev, PTR_ERR(tcm->avdd_gpio), "no avdd gpio\n");
++	tcm->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(tcm->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(tcm->reset_gpio), "no reset gpio\n");
++
++	ret = tcm_power_on(tcm);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, tcm_power_off, tcm);
++	if (ret)
++		return ret;
++
++	ret = tcm_hw_init(tcm);
++	if (ret)
++		return ret;
++
++	tcm->input = devm_input_allocate_device(dev);
++	if (!tcm->input)
++		return -ENOMEM;
++	tcm->input->name = "Synaptics TouchComm Touchscreen";
++	tcm->input->id.bustype = BUS_SPI;
++	input_set_abs_params(tcm->input, ABS_MT_POSITION_X, 0, tcm->max_x, 0, 0);
++	input_set_abs_params(tcm->input, ABS_MT_POSITION_Y, 0, tcm->max_y, 0, 0);
++	input_set_abs_params(tcm->input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
++	input_set_abs_params(tcm->input, ABS_MT_TOUCH_MINOR, 0, 255, 0, 0);
++	input_set_abs_params(tcm->input, ABS_MT_PRESSURE, 0, 255, 0, 0);
++	touchscreen_parse_properties(tcm->input, true, &tcm->props);
++	ret = input_mt_init_slots(tcm->input, TCM_MAX_OBJECTS,
++				  INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
++	if (ret)
++		return ret;
++	ret = input_register_device(tcm->input);
++	if (ret)
++		return ret;
++
++	/* touch reports are usually on already; ask anyway */
++	if (tcm_command(tcm, CMD_ENABLE_REPORT, &report, 1, 500))
++		dev_warn(dev, "enable report failed, continuing\n");
++
++	return devm_request_threaded_irq(dev, spi->irq, NULL, tcm_irq,
++					 IRQF_ONESHOT, "synaptics-tcm", tcm);
++}
++
++static const struct of_device_id tcm_of_match[] = {
++	{ .compatible = "syna,s3910" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, tcm_of_match);
++
++static const struct spi_device_id tcm_spi_ids[] = {
++	{ "s3910" },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, tcm_spi_ids);
++
++static struct spi_driver tcm_driver = {
++	.driver = {
++		.name = "synaptics-tcm-spi",
++		.of_match_table = tcm_of_match,
++	},
++	.id_table = tcm_spi_ids,
++	.probe = tcm_probe,
++};
++module_spi_driver(tcm_driver);
++
++MODULE_DESCRIPTION("Synaptics TouchComm v1 SPI touchscreen driver");
++MODULE_LICENSE("GPL");
+-- 
+2.43.0
+

@@ -117,5 +117,33 @@ s += """
 	clocks = <&rpmhcc RPMH_RF_CLK1>;
 };
 """
+s += """
+/* Touch: Synaptics S3910 (TouchComm v1) on QUP SPI4, as on stock: irq 162,
+ * reset 161, 2.8 V avdd enable 108, vdd from L4B 1.8 V. */
+&apps_rsc {
+	regulators-0 {
+		vreg_l4b_1p8: ldo4 {
+			regulator-name = "vreg_l4b_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+&spi4 {
+	status = "okay";
+
+	touchscreen@0 {
+		compatible = "syna,s3910";
+		reg = <0>;
+		spi-max-frequency = <19000000>;
+		interrupts-extended = <&tlmm 162 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&tlmm 161 GPIO_ACTIVE_LOW>;
+		avdd-gpios = <&tlmm 108 GPIO_ACTIVE_HIGH>;
+		vdd-supply = <&vreg_l4b_1p8>;
+	};
+};
+"""
 open(dst, "w").write(s)
 print("wrote", dst)
