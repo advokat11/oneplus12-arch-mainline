@@ -1,0 +1,9 @@
+// Let wheel members power off and reboot from the shell's power menu.
+// The Hyprland session is not a logind seat session, so the default
+// "allow_active" rule never matches.
+polkit.addRule(function(action, subject) {
+    if (/^org\.freedesktop\.login1\.(power-off|reboot)(-multiple-sessions|-ignore-inhibit)?$/.test(action.id) &&
+        subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+    }
+});

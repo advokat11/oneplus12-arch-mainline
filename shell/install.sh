@@ -4,11 +4,14 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 sudo pacman -S --needed --noconfirm hyprland gtk4 gtk4-layer-shell rust pkgconf gcc \
-	inter-font papirus-icon-theme foot brightnessctl mesa seatd
+	inter-font papirus-icon-theme foot brightnessctl mesa seatd polkit
 cargo build --release
 sudo install -m755 target/release/glass-shell /usr/local/bin/glass-shell
 sudo install -Dm644 cpufreq.conf /etc/tmpfiles.d/cpufreq.conf
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/cpufreq.conf
+sudo install -Dm644 logind-power-key.conf /etc/systemd/logind.conf.d/power-key.conf
+sudo systemctl kill -s HUP systemd-logind   # logind rereads its config on SIGHUP
+sudo install -Dm644 power.rules /etc/polkit-1/rules.d/49-glass-power.rules
 
 install -Dm644 hyprland.lua ~/.config/hypr/hyprland.lua
 mkdir -p ~/.config/gtk-4.0

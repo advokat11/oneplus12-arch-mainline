@@ -2,10 +2,11 @@
 //!
 //! Every piece is a layer-shell surface: wallpaper (background), home screen
 //! (bottom), status bar and home bar (top/overlay), and three sheets that
-//! slide in on the overlay layer: cover screen, control center, app switcher.
+//! slide in on the overlay layer: cover screen, control center, app switcher,
+//! power menu.
 //! The blur behind the glass comes from Hyprland layer rules (see hyprland.conf).
 //!
-//! `glass-shell [cover|home|control|switcher]` talks to the running instance.
+//! `glass-shell [cover|home|control|switcher|power]` talks to the running instance.
 
 use gtk::{gio, glib, pango, prelude::*};
 use gtk4 as gtk;
@@ -35,6 +36,7 @@ struct Ui {
     cover: Sheet,
     control: Sheet,
     switcher: Sheet,
+    power: Sheet,
     cards: gtk::Box,
     refresh_control: Box<dyn Fn()>,
 }
@@ -67,10 +69,16 @@ fn main() -> glib::ExitCode {
             build(app);
         }
         match cl.arguments().get(1).and_then(|a| a.to_str()) {
-            Some("cover") => with_ui(|u| u.cover.show()),
+            // the power key sends "cover" on release, also after a long press opened the menu
+            Some("cover") => with_ui(|u| {
+                if !u.power.win.is_visible() {
+                    u.cover.show()
+                }
+            }),
             Some("home") => go_home(),
             Some("control") => open_control(),
             Some("switcher") => open_switcher(),
+            Some("power") => with_ui(|u| u.power.show()),
             _ => {}
         }
         glib::ExitCode::SUCCESS
@@ -110,9 +118,10 @@ fn build(app: &gtk::Application) {
         .valign(gtk::Align::Center)
         .build();
     let switcher = Sheet::new(app, "glass-switcher", gtk::RevealerTransitionType::Crossfade, &scroll, true, false);
+    let power = Sheet::new(app, "glass-power", gtk::RevealerTransitionType::Crossfade, &power_menu(), true, false);
 
     UI.with(|c| {
-        let _ = c.set(Ui { cover, control, switcher, cards, refresh_control });
+        let _ = c.set(Ui { cover, control, switcher, power, cards, refresh_control });
     });
 
     let tick = move || {
@@ -527,6 +536,7 @@ fn go_home() {
         u.cover.hide();
         u.control.hide();
         u.switcher.hide();
+        u.power.hide();
     });
     dsp(&format!("hl.dsp.focus({{ workspace = {HOME_WS} }})"));
 }
@@ -559,6 +569,38 @@ fn cover() -> (gtk::Box, impl Fn()) {
         }
     };
     (v, tick)
+}
+
+// ---------------------------------------------------------------- power menu
+
+/// Android-style menu on a long press of the power key.
+fn power_menu() -> gtk::Box {
+    let v = boxed(gtk::Orientation::Vertical, 14, &["power"]);
+    v.set_halign(gtk::Align::Center);
+    v.set_valign(gtk::Align::Center);
+    for (icon, text, action) in [
+        ("system-shutdown-symbolic", "Выключить", "poweroff"),
+        ("system-reboot-symbolic", "Перезагрузить", "reboot"),
+    ] {
+        let row = boxed(gtk::Orientation::Horizontal, 16, &[]);
+        let badge = boxed(gtk::Orientation::Vertical, 0, &["power-icon"]);
+        let img = gtk::Image::builder().icon_name(icon).pixel_size(26).vexpand(true).build();
+        badge.append(&img);
+        badge.set_hexpand(false);
+        badge.set_vexpand(false);
+        row.append(&badge);
+        row.append(&label(text, "power-label"));
+        let b = gtk::Button::builder().child(&row).css_classes(["glass", "power-item"]).build();
+        b.connect_clicked(move |_| {
+            with_ui(|u| u.power.hide());
+            // logind does the work; polkit allows it for wheel (see install.sh)
+            if let Err(e) = Command::new("systemctl").arg(action).spawn() {
+                eprintln!("systemctl {action}: {e}");
+            }
+        });
+        v.append(&b);
+    }
+    v
 }
 
 // ---------------------------------------------------------------- control center

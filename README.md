@@ -20,7 +20,7 @@ Goal: an Omarchy-like Hyprland desktop on the phone.
 | Display (msm DRM, DSC command mode panel through Pixelworks Iris 7 in analog bypass) | works, 1440x3168 @ 120 Hz |
 | GPU (Adreno 750) | works (mesa freedreno, Hyprland renders on it) |
 | Touch (Synaptics S3910, SPI) | works (new `synaptics_tcm_spi` driver, TouchComm v1) |
-| Phone shell (`shell/`, Rust + GTK4 on Hyprland 0.57) | works (cover, home, dock, control center, switcher) |
+| Phone shell (`shell/`, Rust + GTK4 on Hyprland 0.57) | works (cover, home, dock, control center, switcher, power menu) |
 | Bluetooth (WCN7850 UART) | not yet (no reply from the chip) |
 | Audio, keys (gpio-keys EPERM), cameras, modem, sensors | not yet |
 
@@ -85,10 +85,16 @@ to frosted. Blur is real: GTK 4.24 `backdrop-filter` hands Hyprland the blur
 regions through ext-background-effect. The cover screen is not a lock: it has
 no authentication.
 
+The power key belongs to Hyprland: a tap shows the cover screen, holding it
+for 0.8 s opens the power menu (power off, reboot). `install.sh` makes logind
+ignore the key (by default it powers off on a tap) and adds a polkit rule so
+`wheel` members may power off and reboot: the Hyprland session started this
+way is not an active logind seat session.
+
 ```sh
 cd shell && ./install.sh          # on the phone, as your user
 LIBSEAT_BACKEND=seatd setsid start-hyprland >/tmp/hypr.log 2>&1 &
-glass-shell cover|home|control|switcher   # drive it from a shell or keybind
+glass-shell cover|home|control|switcher|power   # drive it from a shell or keybind
 ```
 
 Hyprland 0.57 uses a Lua config (`hyprland.lua`) and Lua dispatchers
