@@ -17,4 +17,4 @@ printf '[Settings]\ngtk-icon-theme-name=Papirus-Dark\ngtk-application-prefer-dar
 sudo systemctl enable --now seatd
 sudo gpasswd -a "$USER" seat
 sudo loginctl enable-linger "$USER"
-echo "done. start with: LIBSEAT_BACKEND=seatd setsid Hyprland >/tmp/hypr.log 2>&1 &"
+echo "done. start with: LIBSEAT_BACKEND=seatd setsid start-hyprland >/tmp/hypr.log 2>&1 &"

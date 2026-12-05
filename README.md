@@ -87,7 +87,7 @@ no authentication.
 
 ```sh
 cd shell && ./install.sh          # on the phone, as your user
-LIBSEAT_BACKEND=seatd setsid Hyprland >/tmp/hypr.log 2>&1 &
+LIBSEAT_BACKEND=seatd setsid start-hyprland >/tmp/hypr.log 2>&1 &
 glass-shell cover|home|control|switcher   # drive it from a shell or keybind
 ```
 
