@@ -23,7 +23,9 @@ Goal: an Omarchy-like Hyprland desktop on the phone.
 | Compositor (`compositor/`, Rust on Smithay, draws the shell itself) | early: home screen, status bar, dock, app launch, shade at ~116 fps |
 | Old phone shell (`shell/`, Rust + GTK4 on Hyprland 0.57) | works (cover, home, dock, control center, switcher, power menu, settings), being replaced |
 | Bluetooth (WCN7850 UART) | not yet (no reply from the chip) |
-| Audio, keys (gpio-keys EPERM), cameras, modem, sensors | not yet |
+| Main camera (Sony LYT-808, CCI0 at 0x1a) | stage 1: powered and identified (`lyt808`, chip id 0x9186), no streaming yet |
+| Other cameras (IMX581 wide, OV64B40 tele, IMX615 front) | not yet |
+| Audio, keys (gpio-keys EPERM), modem, sensors | not yet |
 
 ## Layout
 

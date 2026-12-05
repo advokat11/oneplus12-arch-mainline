@@ -1,0 +1,168 @@
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index 5c52007f9..a12c1b5cd 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -137,6 +137,12 @@ config VIDEO_HI847
+           To compile this driver as a module, choose M here: the
+           module will be called hi847.
+ 
++config VIDEO_LYT808
++	tristate "Sony LYT-808 sensor support"
++	depends on OF && I2C
++	help
++	  Sony LYT-808 image sensor, the OnePlus 12 main camera.
++
+ config VIDEO_IMX111
+ 	tristate "Sony IMX111 sensor support"
+ 	select V4L2_CCI_I2C
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index d04bd5724..006dd5a74 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -47,6 +47,7 @@ obj-$(CONFIG_VIDEO_HI846) += hi846.o
+ obj-$(CONFIG_VIDEO_HI847) += hi847.o
+ obj-$(CONFIG_VIDEO_I2C) += video-i2c.o
+ obj-$(CONFIG_VIDEO_IMX111) += imx111.o
++obj-$(CONFIG_VIDEO_LYT808) += lyt808.o
+ obj-$(CONFIG_VIDEO_IMX208) += imx208.o
+ obj-$(CONFIG_VIDEO_IMX214) += imx214.o
+ obj-$(CONFIG_VIDEO_IMX219) += imx219.o
+diff --git a/drivers/media/i2c/lyt808.c b/drivers/media/i2c/lyt808.c
+new file mode 100644
+index 000000000..d94bd0273
+--- /dev/null
++++ b/drivers/media/i2c/lyt808.c
+@@ -0,0 +1,133 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Sony LYT-808 image sensor (OnePlus 12 main camera).
++ *
++ * Stage 1: power the sensor up and identify it on the bus. Streaming comes
++ * once the register tables are known.
++ */
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/regulator/consumer.h>
++
++#define LYT808_REG_ID	0x0016
++#define LYT808_ID	0x9186
++
++/* in power-up order */
++static const char * const lyt808_supplies[] = { "vio", "vana", "vana2", "vdig" };
++
++struct lyt808 {
++	struct device *dev;
++	struct clk *mclk;
++	struct gpio_desc *reset;
++	struct regulator_bulk_data supplies[ARRAY_SIZE(lyt808_supplies)];
++};
++
++static int lyt808_read16(struct i2c_adapter *adap, u16 addr, u16 reg, u16 *val)
++{
++	u8 tx[2] = { reg >> 8, reg & 0xff };
++	u8 rx[2];
++	struct i2c_msg msgs[2] = {
++		{ .addr = addr, .flags = 0, .len = 2, .buf = tx },
++		{ .addr = addr, .flags = I2C_M_RD, .len = 2, .buf = rx },
++	};
++	int ret = i2c_transfer(adap, msgs, 2);
++
++	if (ret != 2)
++		return ret < 0 ? ret : -EIO;
++	*val = rx[0] << 8 | rx[1];
++	return 0;
++}
++
++static int lyt808_power_on(struct lyt808 *s)
++{
++	int i, ret;
++
++	gpiod_set_value_cansleep(s->reset, 1);
++	for (i = 0; i < ARRAY_SIZE(s->supplies); i++) {
++		ret = regulator_enable(s->supplies[i].consumer);
++		if (ret)
++			goto off;
++		usleep_range(1000, 1200);
++	}
++	ret = clk_prepare_enable(s->mclk);
++	if (ret)
++		goto off;
++	usleep_range(1000, 1200);
++	gpiod_set_value_cansleep(s->reset, 0);
++	msleep(10);
++	return 0;
++off:
++	while (--i >= 0)
++		regulator_disable(s->supplies[i].consumer);
++	return ret;
++}
++
++static void lyt808_power_off(struct lyt808 *s)
++{
++	int i;
++
++	gpiod_set_value_cansleep(s->reset, 1);
++	clk_disable_unprepare(s->mclk);
++	for (i = ARRAY_SIZE(s->supplies) - 1; i >= 0; i--)
++		regulator_disable(s->supplies[i].consumer);
++}
++
++static int lyt808_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct lyt808 *s;
++	int i, ret;
++	u16 id;
++
++	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
++	if (!s)
++		return -ENOMEM;
++	s->dev = dev;
++
++	s->mclk = devm_clk_get(dev, NULL);
++	if (IS_ERR(s->mclk))
++		return dev_err_probe(dev, PTR_ERR(s->mclk), "no mclk\n");
++	s->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(s->reset))
++		return dev_err_probe(dev, PTR_ERR(s->reset), "no reset gpio\n");
++	for (i = 0; i < ARRAY_SIZE(lyt808_supplies); i++)
++		s->supplies[i].supply = lyt808_supplies[i];
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(s->supplies), s->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "no supplies\n");
++
++	ret = lyt808_power_on(s);
++	if (ret)
++		return dev_err_probe(dev, ret, "power on\n");
++	ret = lyt808_read16(client->adapter, client->addr, LYT808_REG_ID, &id);
++	lyt808_power_off(s);
++	if (ret)
++		return dev_err_probe(dev, ret, "no answer on the bus\n");
++	if (id != LYT808_ID)
++		return dev_err_probe(dev, -ENODEV, "chip id 0x%04x, expected 0x%04x\n",
++				     id, LYT808_ID);
++	dev_info(dev, "LYT-808 found (id 0x%04x)\n", id);
++
++	return 0;
++}
++
++static const struct of_device_id lyt808_of_match[] = {
++	{ .compatible = "sony,lyt808" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, lyt808_of_match);
++
++static struct i2c_driver lyt808_driver = {
++	.driver = {
++		.name = "lyt808",
++		.of_match_table = lyt808_of_match,
++	},
++	.probe = lyt808_probe,
++};
++module_i2c_driver(lyt808_driver);
++
++MODULE_DESCRIPTION("Sony LYT-808 image sensor driver");
++MODULE_LICENSE("GPL");

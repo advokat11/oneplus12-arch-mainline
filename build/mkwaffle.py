@@ -145,5 +145,36 @@ s += """
 	};
 };
 """
+s += """
+/* Main camera: Sony LYT-808 on CCI0 master 1, as on stock cam-sensor0: MCLK1
+ * (gpio 101) at 19.2 MHz, reset gpio 82, CSIPHY1. Stock rails: vana L6M 1.8 V,
+ * vana2 (v_custom1) L3M 2.8 V, vdig L1M 1.1 V, vio L3N 1.8 V. The MTP dts runs
+ * L6M at 2.8 V, so it is pinned to the stock 1.8 V here. */
+&vreg_l6m_2p8 {
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <1800000>;
+};
+
+&cci0 {
+	status = "okay";
+};
+
+&cci0_i2c1 {
+	camera@1a {
+		compatible = "sony,lyt808";
+		reg = <0x1a>;
+		clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clock-rates = <19200000>;
+		pinctrl-0 = <&cam1_default>;
+		pinctrl-names = "default";
+		reset-gpios = <&tlmm 82 GPIO_ACTIVE_LOW>;
+		vio-supply = <&vreg_l3n_1p8>;
+		vana-supply = <&vreg_l6m_2p8>;
+		vana2-supply = <&vreg_l3m_2p8>;
+		vdig-supply = <&vreg_l1m_1p1>;
+	};
+};
+"""
 open(dst, "w").write(s)
 print("wrote", dst)
