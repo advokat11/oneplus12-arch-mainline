@@ -14,6 +14,8 @@ const GRID_Y: f64 = 64.0;
 const TILE: f64 = 64.0;
 const DOCK_H: f64 = 92.0;
 const DOCK_Y: f64 = H - 18.0 - DOCK_H;
+/// Installed but useless here: they need a running server, missing Qt, or X11.
+const HIDE: [&str; 4] = ["footclient", "foot-server", "cmake-gui", "lstopo"];
 const DOCK: [&str; 4] = ["org.gnome.Calls", "sm.puri.Chatty", "glass-settings", "foot"];
 
 pub struct App {
@@ -38,7 +40,7 @@ pub fn apps() -> Vec<App> {
             let Some(id) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".desktop")) else {
                 continue;
             };
-            if v.iter().any(|a| a.id == id) {
+            if v.iter().any(|a| a.id == id) || HIDE.contains(&id) {
                 continue; // earlier dirs win
             }
             if let Some(a) = parse_desktop(id, &fs::read_to_string(&p).unwrap_or_default()) {
@@ -82,8 +84,9 @@ pub fn launch(app: &App) {
     let args: Vec<&str> = app.exec.split_whitespace().filter(|a| !a.starts_with('%')).collect();
     let Some((cmd, rest)) = args.split_first() else { return };
     let home = std::env::var("HOME").unwrap_or("/".into());
-    if let Err(e) = Command::new(cmd).args(rest).current_dir(home).spawn() {
-        eprintln!("launch {}: {e}", app.id);
+    match Command::new(cmd).args(rest).current_dir(home).spawn() {
+        Ok(child) => reap(child),
+        Err(e) => eprintln!("launch {}: {e}", app.id),
     }
 }
 
@@ -364,7 +367,16 @@ pub fn rfkill_blocked(kind: &str) -> bool {
 }
 
 pub fn rfkill(block: bool, kind: &str) {
-    let _ = Command::new("rfkill").args([if block { "block" } else { "unblock" }, kind]).spawn();
+    if let Ok(c) = Command::new("rfkill").args([if block { "block" } else { "unblock" }, kind]).spawn() {
+        reap(c);
+    }
+}
+
+/// Wait for a child on its own thread, so it does not stay a zombie.
+pub fn reap(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 fn backlight() -> Option<std::path::PathBuf> {

@@ -186,6 +186,7 @@ struct State {
     sun_buf: MemoryRenderBuffer,
     ctl_state: ([bool; 4], Option<(u32, bool)>),
     bright: f64,
+    shot: bool,
 }
 
 impl State {
@@ -246,6 +247,12 @@ impl State {
             }
         } else {
             elems.extend(tex(r, (0.0, 0.0), &self.home_buf, None));
+        }
+
+        if std::mem::take(&mut self.shot) {
+            if let Err(e) = self.screenshot(&elems) {
+                eprintln!("screenshot: {e}");
+            }
         }
 
         match self.drm_output.render_frame(&mut self.renderer, &elems, [0.05, 0.06, 0.10, 1.0], FrameFlags::DEFAULT) {
@@ -340,6 +347,7 @@ impl State {
     }
 
     fn open_app(&mut self, i: usize) {
+        eprintln!("open {}", self.apps[i].id);
         let id = self.apps[i].id.to_lowercase();
         let running = self.windows.iter().find(|w| {
             let tl = w.toplevel().unwrap();
@@ -393,7 +401,59 @@ impl State {
         self.draw_controls();
     }
 
+    /// Render the frame offscreen and save it as $XDG_RUNTIME_DIR/glass-shot.png.
+    fn screenshot(&mut self, elems: &[Elem]) -> Result<(), String> {
+        use smithay::backend::renderer::{Bind, ExportMem, Offscreen, damage::OutputDamageTracker, gles::GlesTexture};
+        let (w, h) = (self.size.w * SCALE, self.size.h * SCALE);
+        let r = &mut self.renderer;
+        let mut tex: GlesTexture = r.create_buffer(Fourcc::Abgr8888, (w, h).into()).map_err(|e| e.to_string())?;
+        let mut fb = r.bind(&mut tex).map_err(|e| e.to_string())?;
+        let mut dt = OutputDamageTracker::new((w, h), SCALE as f64, Transform::Normal);
+        dt.render_output(r, &mut fb, 0, elems, [0.05, 0.06, 0.10, 1.0]).map_err(|e| format!("{e:?}"))?;
+        let map = r.copy_framebuffer(&fb, Rectangle::from_size((w, h).into()), Fourcc::Abgr8888).map_err(|e| e.to_string())?;
+        let px = r.map_texture(&map).map_err(|e| e.to_string())?.to_vec();
+        let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or("/tmp".into());
+        ui::dump(&dir, "glass-shot", &(px, w, h));
+        eprintln!("screenshot saved");
+        Ok(())
+    }
+
+    /// Debug commands from $XDG_RUNTIME_DIR/glass-cmd: "shot", "tap X Y" (logical), "home".
+    fn run_cmd(&mut self) {
+        let path = format!("{}/glass-cmd", std::env::var("XDG_RUNTIME_DIR").unwrap_or("/tmp".into()));
+        let Ok(text) = std::fs::read_to_string(&path) else { return };
+        let _ = std::fs::remove_file(&path);
+        for line in text.lines() {
+            let w: Vec<&str> = line.split_whitespace().collect();
+            match w.as_slice() {
+                ["shot"] => {
+                    self.shot = true;
+                    self.schedule();
+                }
+                ["home"] => self.show(None),
+                ["tap", x, y] => {
+                    let (x, y) = (x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
+                    self.tap_at(x, y);
+                }
+                _ => eprintln!("glass-cmd: {line}?"),
+            }
+        }
+    }
+
+    fn tap_at(&mut self, x: f64, y: f64) {
+        if self.shade_p == 1.0 {
+            if let Some(ui::Ctl::Toggle(i)) = ui::ctl_hit(x, y) {
+                self.toggle(i);
+            }
+        } else if self.current.is_none() {
+            if let Some(ui::Hit::App(i)) = ui::hit(&self.apps, x, y) {
+                self.open_app(i);
+            }
+        }
+    }
+
     fn tick_bar(&mut self) {
+        self.run_cmd();
         self.tick_controls();
         let now = (ui::clock(), ui::battery());
         if now != self.bar_text {
@@ -518,12 +578,7 @@ impl State {
                     let tap = dx.hypot(dy) < 12.0;
                     match p.kind {
                         PressKind::HomeSwipe if dy < -60.0 => self.show(None),
-                        PressKind::Tap if tap => {
-                            if let Some(ui::Hit::App(i)) = ui::hit(&self.apps, p.from.x, p.from.y) {
-                                self.open_app(i);
-                            }
-                        }
-                        PressKind::Toggle(i) if tap => self.toggle(i),
+                        PressKind::Tap | PressKind::Toggle(_) if tap => self.tap_at(p.from.x, p.from.y),
                         _ => {}
                     }
                     return;
@@ -618,6 +673,7 @@ impl XdgShellHandler for State {
             s.states.set(xdg_toplevel::State::Activated);
             s.states.set(xdg_toplevel::State::Maximized);
         });
+        eprintln!("new window");
         let w = Window::new_wayland_window(surface);
         self.windows.push(w.clone());
         self.show(Some(w));
@@ -834,6 +890,7 @@ fn main() {
         sun_buf: buffer(ui::rasterize(&ui::sun_svg(), ui::SUN, ui::SUN, SCALE as f32), SCALE),
         ctl_state: ([false; 4], None),
         bright: ui::brightness(),
+        shot: false,
         apps,
         windows: Vec::new(),
         current: None,
