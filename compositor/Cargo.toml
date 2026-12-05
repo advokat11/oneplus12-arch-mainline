@@ -1,0 +1,22 @@
+[package]
+name = "glass"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0"
+
+[dependencies]
+resvg = "0.45"
+
+[dependencies.smithay]
+git = "https://github.com/Smithay/smithay.git"
+rev = "57e6972"
+default-features = false
+features = [
+    "backend_drm", "backend_gbm", "backend_egl", "backend_libinput",
+    "backend_session_libseat", "backend_udev", "renderer_gl", "use_system_lib",
+    "desktop", "wayland_frontend",
+]
+
+[profile.release]
+lto = "thin"
+strip = true

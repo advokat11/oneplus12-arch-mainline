@@ -20,7 +20,8 @@ Goal: an Omarchy-like Hyprland desktop on the phone.
 | Display (msm DRM, DSC command mode panel through Pixelworks Iris 7 in analog bypass) | works, 1440x3168 @ 120 Hz |
 | GPU (Adreno 750) | works (mesa freedreno, Hyprland renders on it) |
 | Touch (Synaptics S3910, SPI) | works (new `synaptics_tcm_spi` driver, TouchComm v1) |
-| Phone shell (`shell/`, Rust + GTK4 on Hyprland 0.57) | works (cover, home, dock, control center, switcher, power menu, settings) |
+| Compositor (`compositor/`, Rust on Smithay, draws the shell itself) | early: home screen, status bar, dock, app launch, shade at ~116 fps |
+| Old phone shell (`shell/`, Rust + GTK4 on Hyprland 0.57) | works (cover, home, dock, control center, switcher, power menu, settings), being replaced |
 | Bluetooth (WCN7850 UART) | not yet (no reply from the chip) |
 | Audio, keys (gpio-keys EPERM), cameras, modem, sensors | not yet |
 
@@ -42,7 +43,8 @@ build/    mkwaffle.py   generates sm8650-oneplus-waffle.dts from caihong
           f2fs_shrink.c online F2FS_IOC_RESIZE_FS, used to shrink userdata
 rootfs/   chroot-setup.sh  Arch setup (users, SSH keys, USB gadget, networkd, remoteprocs)
           enter-chroot.sh / fix-fw.sh  run from Android root while installing
-shell/    glass-shell: phone shell in Rust (GTK4 + gtk4-layer-shell), hyprland.lua, install.sh
+compositor/ glass: phone compositor in Rust on Smithay (DRM/GBM/GLES, libinput touch, resvg shell)
+shell/    glass-shell: older phone shell in Rust (GTK4 + gtk4-layer-shell), hyprland.lua, install.sh
 tools/    flash-slot-b.ps1, back-to-android.ps1, tn.ps1 (one-shot telnet client)
 ```
 
@@ -74,6 +76,28 @@ tools\back-to-android.ps1     # fastboot --set-active=a
 
 From a running Arch system: `systemctl reboot --reboot-argument=bootloader`.
 
+## Compositor
+
+`compositor/` is glass, a phone compositor on Smithay that draws the shell
+itself, so nothing goes through a toolkit. It opens `/dev/dri/card1` through
+seatd, runs the panel's preferred mode (1440x3168 @ 120 Hz, scale 3), maps
+every app maximized below the status bar, and draws the home screen, dock,
+status bar and shade as SVG (resvg) once, then only moves textures on the GPU.
+
+* Swipe down from the top edge: shade (follows the finger, flick to open/close).
+* Tap an icon: start the app, or bring back its window.
+* Swipe up from the bottom edge inside an app: home.
+
+```sh
+cargo build --release            # on the phone, in compositor/
+# with Hyprland stopped, as root:
+runuser -u user -- env XDG_RUNTIME_DIR=/run/user/1000 LIBSEAT_BACKEND=seatd \
+  target/release/glass [app to start]
+```
+
+`GLASS_DEMO=1` opens and closes the shade every second and logs fps;
+`GLASS_DUMP=dir` writes the home screen, bar and shade as PNG.
+
 ## Phone shell
 
 `shell/` is glass-shell, a small Rust phone shell for Hyprland in a translucent
@@ -91,8 +115,9 @@ when the status bar is pulled down and closes with a flick up. The dock holds
 GNOME Calls, Chatty, the shell's own settings page and foot; Calls and Chatty
 have nothing to talk to until the modem is brought up. Brightness is written
 to sysfs directly (`backlight.rules` gives the video group access).
-Sheet animations currently reach only 15-35 fps under Hyprland and 25-90 fps
-under Smithay's anvil: see the gotcha about command-mode vblank events.
+Sheet animations reach only 15-35 fps here: GTK's `backdrop-filter` blurs the
+sheet's backdrop on the CPU side of GTK's renderer every frame. That is why the
+shell moves into the compositor (`compositor/`).
 
 The power key belongs to Hyprland: a tap shows the cover screen, holding it
 for 0.8 s opens the power menu (power off, reboot). `install.sh` makes logind
@@ -121,10 +146,10 @@ Hyprland 0.57 uses a Lua config (`hyprland.lua`) and Lua dispatchers
   swaps in the rate block of `wqhd_sdc_120` (registers `0x60`, `0xb0`, `0xb8`,
   `0x85`, no `0x98`..`0x9b`) and doubles the mode clock; porches and DSI clock
   are the same for both timings.
-* Clients do not get 120 Hz frame pacing yet. anvil logs "display running
-  faster than expected, throttling vblanks": the msm command-mode path
-  delivers page-flip events off the 120 Hz cadence. Compositor-driven
-  animations (Hyprland's own) do reach ~116 fps.
+* The display and GPU do 120 Hz: glass animates at 113-119 fps. In command
+  mode the flip event arrives 0.1-8 ms after a commit, so anvil warns "display
+  running faster than expected"; that is harmless. Slow GTK sheets come from
+  `backdrop-filter`, not the kernel.
 * The default `conservative` cpufreq governor ramps too slowly for the UI;
   `shell/cpufreq.conf` (tmpfiles.d) switches all clusters to `schedutil`.
 * Iris 7: its reset (GPIO 97), power and wakeup lines are left untouched so it
