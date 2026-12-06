@@ -18,9 +18,6 @@ const DOCK_Y: f64 = H - 18.0 - DOCK_H;
 const HIDE: [&str; 6] = ["footclient", "foot-server", "cmake-gui", "lstopo", "qv4l2", "qvidcap"];
 const DOCK: [&str; 4] = ["org.gnome.Calls", "sm.puri.Chatty", "glass-settings", "foot"];
 
-/// id of the built-in camera, shown when the camera pipeline exists
-pub const CAMERA: &str = "glass-camera";
-
 pub struct App {
     pub id: String,
     pub name: String,
@@ -51,21 +48,8 @@ pub fn apps() -> Vec<App> {
             }
         }
     }
-    if Path::new("/dev/media0").exists() {
-        v.push(App { id: CAMERA.into(), name: "Камера".into(), icon: Some("accessories-camera".into()), exec: String::new() });
-    }
     v.sort_by_key(|a| a.name.to_lowercase());
     v
-}
-
-/// Shutter button: white disc in a ring, 72 x 72 logical.
-pub fn shutter_svg() -> String {
-    r##"<circle cx="36" cy="36" r="33" fill="none" stroke="#fff" stroke-width="4"/><circle cx="36" cy="36" r="27" fill="#fff"/>"##.into()
-}
-
-/// Next-camera button: two arrows chasing each other round a dark disc.
-pub fn switch_svg() -> String {
-    r##"<circle cx="26" cy="26" r="25" fill="#3a3a3c"/><g fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"><path d="M15 24a11 11 0 0 1 20-6"/><path d="M37 28a11 11 0 0 1-20 6"/></g><path d="M37 12v8h-8z M15 40v-8h8z" fill="#fff"/>"##.into()
 }
 
 fn parse_desktop(id: &str, text: &str) -> Option<App> {

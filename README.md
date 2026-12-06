@@ -20,13 +20,14 @@ Goal: an Omarchy-like Hyprland desktop on the phone.
 | Display (msm DRM, DSC command mode panel through Pixelworks Iris 7 in analog bypass) | works, 1440x3168 @ 120 Hz |
 | GPU (Adreno 750) | works (mesa freedreno, Hyprland renders on it) |
 | Touch (Synaptics S3910, SPI) | works (new `synaptics_tcm_spi` driver, TouchComm v1) |
-| Compositor (`compositor/`, Rust on Smithay, draws the shell itself) | early: home screen, status bar, dock, app launch, shade at ~116 fps, camera |
+| Compositor (`compositor/`, Rust on Smithay, draws the shell itself) | early: home screen, status bar, dock, app launch, shade at ~116 fps |
+| Camera app (`apps/camera/`, glass-camera, Wayland client) | live preview of all four cameras, AE, grey-world WB, contrast AF, PNG shots |
 | Old phone shell (`shell/`, Rust + GTK4 on Hyprland 0.57) | works (cover, home, dock, control center, switcher, power menu, settings), being replaced |
 | Bluetooth (WCN7850 UART) | not yet (no reply from the chip) |
 | Main camera (Sony LYT-808, C-PHY 3 trios on CSIPHY1) | photos: 2048x1152 RAW10, exposure/gain controls, AK7316 focus, `tools/camshot.py` (no ISP, no OIS yet) |
-| Ultra-wide camera (Sony IMX581, C-PHY 3 trios on CSIPHY2) | raw frames 1920x1080, in the compositor camera |
-| Front camera (Sony IMX615, D-PHY 4 lanes on CSIPHY4, QUP I2C9) | raw frames 1920x1080, in the compositor camera (mirrored preview) |
-| Tele camera (OmniVision OV64B40, C-PHY 3 trios on CSIPHY0) | raw frames 1920x1080, in the compositor camera (no focus motor yet) |
+| Ultra-wide camera (Sony IMX581, C-PHY 3 trios on CSIPHY2) | raw frames 1920x1080, in glass-camera |
+| Front camera (Sony IMX615, D-PHY 4 lanes on CSIPHY4, QUP I2C9) | raw frames 1920x1080, in glass-camera (mirrored preview) |
+| Tele camera (OmniVision OV64B40, C-PHY 3 trios on CSIPHY0) | raw frames 1920x1080, in glass-camera (no focus motor yet) |
 | Audio, keys (gpio-keys EPERM), modem, sensors | not yet |
 
 ## Layout
@@ -50,6 +51,7 @@ build/    mkwaffle.py   generates sm8650-oneplus-waffle.dts from caihong
 rootfs/   chroot-setup.sh  Arch setup (users, SSH keys, USB gadget, networkd, remoteprocs)
           enter-chroot.sh / fix-fw.sh  run from Android root while installing
 compositor/ glass: phone compositor in Rust on Smithay (DRM/GBM/GLES, libinput touch, resvg shell)
+apps/     camera/  glass-camera: the camera app, a plain Wayland client (smithay-client-toolkit)
 shell/    glass-shell: older phone shell in Rust (GTK4 + gtk4-layer-shell), hyprland.lua, install.sh
 tools/    flash-slot-b.ps1, back-to-android.ps1, tn.ps1 (one-shot telnet client)
           lyt808-fw.py  builds the cameras' register files from your own odm partition
@@ -100,11 +102,8 @@ status bar and shade as SVG (resvg) once, then only moves textures on the GPU.
 * Swipe down from the top edge: shade (follows the finger, flick to open/close).
 * Tap an icon: start the app, or bring back its window.
 * Swipe up from the bottom edge inside an app: home.
-* Camera icon (shown when `/dev/media0` exists): live preview of the main
-  camera (the button right of the shutter cycles main, ultra-wide, tele and front) at 30 fps with auto exposure, grey-world white balance and contrast
-  AF; tap the picture to refocus, the round button saves a PNG to
-  `~/Pictures`, swipe up from the bottom edge to leave. The user needs the
-  `video` group and v4l-utils (`media-ctl`, `v4l2-ctl`).
+* An app that is not on screen gets the xdg_toplevel `suspended` state, so it
+  can stop work nobody sees.
 * Shade = control center: Wi-Fi, Bluetooth, airplane mode, settings, a
   brightness pill (drag it, relative like iOS) and the battery. The user needs
   the `rfkill` group for the radio toggles (`usermod -aG rfkill user`).
@@ -118,6 +117,22 @@ runuser -u user -- env XDG_RUNTIME_DIR=/run/user/1000 LIBSEAT_BACKEND=seatd \
 
 `GLASS_DEMO=1` opens and closes the shade every second and logs fps;
 `GLASS_DUMP=dir` writes the home screen, bar and shade as PNG.
+
+## Camera app
+
+`apps/camera/` is glass-camera, an ordinary Wayland client like any
+third-party app: live preview at 30 fps with auto exposure, grey-world white
+balance and contrast AF. The button right of the shutter cycles main,
+ultra-wide, tele and front; tap the picture to refocus; the shutter saves a
+PNG to `~/Pictures`. It stops streaming while suspended (another app or the
+home screen is shown). The user needs the `video` group and v4l-utils
+(`media-ctl`, `v4l2-ctl`).
+
+```sh
+cargo build --release            # on the phone, in apps/camera/
+install -m755 target/release/glass-camera /usr/local/bin/
+install -m644 glass-camera.desktop /usr/local/share/applications/
+```
 
 ## Phone shell
 
@@ -213,7 +228,7 @@ trios at 1589.6 Msps, and runs on the same driver (`ovti,ov64b40`) with its
 own registers: chip ID 0x300b (0x6442), VTS 0x380e, exposure 0x3500 in lines,
 analogue gain 0x3508 (0x100 = 1x, up to 15.5x). Its 1920x1080 binned mode runs
 240 fps (1428 lines). The colour bar test pattern (0x50c1 = 1) shows the
-Bayer order is GBRG, so the subdev reports SGBRG10 and the compositor starts
+Bayer order is GBRG, so the subdev reports SGBRG10 and glass-camera starts
 its RGGB quads one row down. Stock rails: vana L4N, vdig L1N (run at 1.096 V
 like L2N), vio L3N, v_custom1 L5N 2.8 V; the focus motor and OIS (vaf L7N)
 are not driven yet.

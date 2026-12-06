@@ -53,6 +53,9 @@ Exec=notes %U
   (1440x3168 panel, 480x1056 logical); draw for a 480 px wide portrait screen.
 * Swipe up from the bottom edge returns home; apps need no back or close
   button for that.
+* A window that is not on screen gets the xdg_toplevel `suspended` state
+  (xdg_wm_base v6): stop cameras, animations and other work until it clears.
+* `apps/camera/` is a complete example (smithay-client-toolkit, wl_shm, touch).
 
 Wayland globals glass offers today: `wl_compositor`, `wl_shm`,
 `zwp_linux_dmabuf_v1`, `wl_seat` (touch, keyboard), `wl_data_device_manager`,
@@ -66,7 +69,7 @@ Known places that break these rules, in the order to fix them:
 
 | What | Rule | Fix |
 |---|---|---|
-| The camera runs inside glass (`compositor/src/camera.rs`, `ui::CAMERA`, shutter and switch buttons) | 1, 2, 5 | Separate `glass-camera` app; sensor pipeline into a library/daemon (later libcamera pipeline handler) |
+| The camera app drives `media-ctl`/`v4l2-ctl` itself | 5 | Sensor pipeline into a library/daemon (later a libcamera pipeline handler) |
 | The settings button opens the hard-coded id `glass-settings` | 3 | Open whatever handles `x-scheme-handler/settings` (or a config key) |
 | Shade toggles call `rfkill` and read sysfs battery directly | 5 | Talk to iwd/BlueZ/UPower over D-Bus |
 | `HIDE` list of broken launchers compiled in | 7 | `hidden` list in the config dir |

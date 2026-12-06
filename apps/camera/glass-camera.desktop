@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Camera
+Name[ru]=Камера
+Icon=accessories-camera
+Exec=glass-camera
+Categories=Graphics;Photography;

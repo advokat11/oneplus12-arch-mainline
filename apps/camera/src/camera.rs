@@ -1,12 +1,11 @@
 //! Camera preview: sensor -> csiphyN -> csid0 -> vfe0 rdi0, RAW10.
 //!
 //! A thread reads frames from `v4l2-ctl --stream-to=-`, debayers them to a
-//! portrait 576x1024 RGBA preview (2x2 bins, 8 MSBs), meters exposure and
+//! portrait PW x PH XRGB8888 preview (2x2 bins, 8 MSBs), meters exposure and
 //! grey-world white balance, runs a contrast AF sweep on request and saves
 //! photos. Controls go through `v4l2-ctl -c` on the sensor and lens subdevs.
 
-use resvg::tiny_skia;
-use smithay::reexports::calloop::channel::{self, Channel};
+use smithay_client_toolkit::reexports::calloop::channel::{self, Channel};
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -35,9 +34,9 @@ pub static SENSORS: [Sensor; 4] = [
     Sensor { entity: "lyt808 4-0010", phy: "msm_csiphy4", lens: None, w: 1920, h: 1080, fll: 1302 * 4, gain_max: 960, front: true, ov: false },
 ];
 
-/// preview size, portrait
-pub const PW: i32 = 576;
-pub const PH: i32 = 1024;
+/// preview size, portrait 9:16: 480 logical wide at buffer scale 2
+pub const PW: i32 = 960;
+pub const PH: i32 = 1706;
 
 const BLACK: f32 = 64.0;
 const WHITE: f32 = 1023.0 - BLACK;
@@ -268,9 +267,10 @@ impl Loop {
                 let o = qx / 2 * 5 + (qx % 2) * 2;
                 let g = ((r0[o + 1] as u16 + r1[o] as u16) / 2) as usize;
                 let d = (qxi * pw + ox) * 4;
-                px[d] = l[0][r0[o] as usize];
+                // XRGB8888 is B, G, R, X in memory
+                px[d] = l[2][r1[o + 1] as usize];
                 px[d + 1] = l[1][g];
-                px[d + 2] = l[2][r1[o + 1] as usize];
+                px[d + 2] = l[0][r0[o] as usize];
             }
         }
         px
