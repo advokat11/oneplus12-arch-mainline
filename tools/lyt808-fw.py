@@ -3,8 +3,8 @@
 
     lyt808-fw.py /odm/lib64/camera /usr/lib/firmware/updates
 
-Writes lyt808.bin (main), imx581.bin (ultra-wide) and imx615.bin (front).
-The tables are Sony/OnePlus data: they are read from the odm partition of the
+Writes lyt808.bin (main), imx581.bin (ultra-wide), imx615.bin (front) and
+ov64b40.bin (tele). The tables are Sony/OmniVision/OnePlus data: they are read from the odm partition of the
 phone they run on and never go into this repository.
 
 Output: b"SONYCAM\\2", u16 init count, u16 mode count, u16 width, u16 height,
@@ -16,13 +16,18 @@ import struct
 import sys
 
 # out name: (CamX module, (width, height, line length) of the mode we run)
+# line length is in the sensor's own units (OmniVision HTS is not in pixels)
 SENSORS = {
     "lyt808": ("sunny_lyt808", (2048, 1152, 5488)),  # 4x4 binned 16:9, 240 fps
     "imx581": ("qtech_imx581", (1920, 1080, 5376)),  # 4x4 binned 16:9, 240 fps
     # 2x2 binned 16:9, 120 fps. The Fab2 table adds 0x574b/0x5765; without
     # them this phone's IMX615 reads out nothing but black level.
     "imx615": ("qtech_imx615_Fab2", (1920, 1080, 3768)),
+    "ov64b40": ("sunny_ov64b40_tele", (1920, 1080, 336)),  # binned 16:9, 240 fps
 }
+
+# output width, height, line length, frame length registers (16 bit each)
+GEOMETRY = {"sony": (0x034c, 0x034e, 0x0342, 0x0340), "ov": (0x3808, 0x380a, 0x380c, 0x380e)}
 
 
 def load(path):
@@ -88,12 +93,15 @@ def build(module, mode_key, out):
     vs, sym = load(module)
     arrs = arrays(vs, sym)
     init = max(arrs, key=len)
-    assert (0x0136, 0x13, 0) in init, "init table should set EXCK 19.2 MHz"
+    # software reset: give the sensor a moment before the next write
+    init = [(a, v, max(d, 5) if a == 0x0103 else d) for a, v, d in init]
+    geo = GEOMETRY["ov" if out.endswith("ov64b40.bin") else "sony"]
+    assert geo[0] != 0x034c or (0x0136, 0x13, 0) in init, "init table should set EXCK 19.2 MHz"
 
     def regs(a):
         r = {x: v for x, v, _ in a}
         g = lambda x: r.get(x, 0) << 8 | r.get(x + 1, 0)
-        return g(0x034c), g(0x034e), g(0x0342), g(0x0340)
+        return tuple(g(x) for x in geo)
 
     modes = [a for a in arrs if regs(a)[:3] == mode_key]
     if len({tuple(m) for m in modes}) != 1:

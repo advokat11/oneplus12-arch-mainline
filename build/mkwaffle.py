@@ -329,6 +329,49 @@ s += """
 	};
 };
 
+/* Tele: OmniVision OV64B40 on CCI1 master 0, as on stock cam-sensor2: MCLK3
+ * (gpio 103), reset gpio 109, CSIPHY0, C-PHY 3 trios. Stock rails: vana L4N
+ * 2.8 V, vdig L1N 1.1 V, vio L3N, v_custom1 L5N 2.8 V (vaf L7N is for the
+ * focus motor and OIS, not used yet). */
+&vreg_l1n_1p1 {
+	/* 1.096 V like L2N: 1.104 V on L2N resets the phone */
+	regulator-min-microvolt = <1096000>;
+	regulator-max-microvolt = <1096000>;
+};
+
+&cci1 {
+	status = "okay";
+};
+
+&cci1_i2c0 {
+	camera@10 {
+		compatible = "ovti,ov64b40";
+		reg = <0x10>;
+		clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		assigned-clock-rates = <19200000>;
+		pinctrl-0 = <&cam3_default>;
+		pinctrl-names = "default";
+		reset-gpios = <&tlmm 109 GPIO_ACTIVE_LOW>;
+		vio-supply = <&vreg_l3n_1p8>;
+		vana-supply = <&vreg_l4n_1p8>;
+		vana2-supply = <&vreg_l5n_2p8>;
+		vdig-supply = <&vreg_l1n_1p1>;
+		orientation = <1>; /* back */
+		rotation = <90>;
+
+		port {
+			ov64b40_ep: endpoint {
+				bus-type = <1>; /* MEDIA_BUS_TYPE_CSI2_CPHY */
+				data-lanes = <0 1 2>;
+				/* CamX: 1589.6 Msps per trio */
+				link-frequencies = /bits/ 64 <794800000>;
+				remote-endpoint = <&csiphy0_ep>;
+			};
+		};
+	};
+};
+
 /* CSIPHY rails as on stock: L2I 0.88 V, L3I 1.2 V */
 &camss {
 	vdd-csiphy01-0p9-supply = <&vreg_l2i_0p88>;
@@ -338,6 +381,14 @@ s += """
 	status = "okay";
 
 	ports {
+		port@0 {
+			csiphy0_ep: endpoint {
+				bus-type = <1>; /* MEDIA_BUS_TYPE_CSI2_CPHY */
+				data-lanes = <0 1 2>;
+				remote-endpoint = <&ov64b40_ep>;
+			};
+		};
+
 		port@1 {
 			csiphy1_ep: endpoint {
 				bus-type = <1>; /* MEDIA_BUS_TYPE_CSI2_CPHY */

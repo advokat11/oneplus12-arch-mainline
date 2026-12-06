@@ -26,7 +26,7 @@ Goal: an Omarchy-like Hyprland desktop on the phone.
 | Main camera (Sony LYT-808, C-PHY 3 trios on CSIPHY1) | photos: 2048x1152 RAW10, exposure/gain controls, AK7316 focus, `tools/camshot.py` (no ISP, no OIS yet) |
 | Ultra-wide camera (Sony IMX581, C-PHY 3 trios on CSIPHY2) | raw frames 1920x1080, in the compositor camera |
 | Front camera (Sony IMX615, D-PHY 4 lanes on CSIPHY4, QUP I2C9) | raw frames 1920x1080, in the compositor camera (mirrored preview) |
-| Tele camera (OmniVision OV64B40) | not yet |
+| Tele camera (OmniVision OV64B40, C-PHY 3 trios on CSIPHY0) | raw frames 1920x1080, in the compositor camera (no focus motor yet) |
 | Audio, keys (gpio-keys EPERM), modem, sensors | not yet |
 
 ## Layout
@@ -37,7 +37,7 @@ kernel/   patches against v7.3-rc7 (git format-patch) and waffle_defconfig
             0002-sm8650-soc  SM8650 SoC patches from the same port (panel patches skipped)
             0003-waffle      OnePlus 12 DT (generated) + panel-oneplus-waffle driver
             0004-touch       synaptics_tcm_spi driver + S3910 node on SPI4
-            0005-camera-lyt808  lyt808 driver: LYT-808, IMX581, IMX615 (plain diff, git apply)
+            0005-camera-lyt808  lyt808 driver: LYT-808, IMX581, IMX615, OV64B40 (plain diff, git apply)
             0006-camss-cphy-sm8650  C-PHY for the SM8650 CSIPHY/CSID, CAMNOC NRT clock (plain diff, git apply)
 build/    mkwaffle.py   generates sm8650-oneplus-waffle.dts from caihong
           mkpanel.py    turns the lmdpdg-generated driver into panel-oneplus-waffle.c
@@ -96,7 +96,7 @@ status bar and shade as SVG (resvg) once, then only moves textures on the GPU.
 * Tap an icon: start the app, or bring back its window.
 * Swipe up from the bottom edge inside an app: home.
 * Camera icon (shown when `/dev/media0` exists): live preview of the main
-  camera (the button right of the shutter cycles main, ultra-wide and front) at 30 fps with auto exposure, grey-world white balance and contrast
+  camera (the button right of the shutter cycles main, ultra-wide, tele and front) at 30 fps with auto exposure, grey-world white balance and contrast
   AF; tap the picture to refocus, the round button saves a PNG to
   `~/Pictures`, swipe up from the bottom edge to leave. The user needs the
   `video` group and v4l-utils (`media-ctl`, `v4l2-ctl`).
@@ -157,7 +157,8 @@ C-PHY with 3 trios. Mainline CAMSS only did D-PHY; `0006` adds C-PHY for the
 SM8650 CSIPHY (v2.2.0 sequence and per-rate tables from Qualcomm's GPL
 camera-kernel) and sets the CSID PHY type. The sensor's register tables are
 Sony/OnePlus data, so the driver loads them from firmware files (`lyt808.bin`,
-`imx581.bin`, `imx615.bin`: init table, one mode, its size and line time),
+`imx581.bin`, `imx615.bin`, `ov64b40.bin`: init table, one mode, its size and
+line time),
 which you build from your own phone's odm partition:
 
 ```sh
@@ -201,6 +202,20 @@ lines of 6.4 us). Three things kept it dark:
 * The plain `qtech_imx615` table reads out nothing but black level (exactly
   64, no noise) on this phone; the `qtech_imx615_Fab2` table, which adds
   0x574b and 0x5765, gives pictures, so `lyt808-fw.py` uses that one.
+
+The tele OV64B40 sits on CCI1 master 0 (0x10) and CSIPHY0, C-PHY with 3
+trios at 1589.6 Msps, and runs on the same driver (`ovti,ov64b40`) with its
+own registers: chip ID 0x300b (0x6442), VTS 0x380e, exposure 0x3500 in lines,
+analogue gain 0x3508 (0x100 = 1x, up to 15.5x). Its 1920x1080 binned mode runs
+240 fps (1428 lines). The colour bar test pattern (0x50c1 = 1) shows the
+Bayer order is GBRG, so the subdev reports SGBRG10 and the compositor starts
+its RGGB quads one row down. Stock rails: vana L4N, vdig L1N (run at 1.096 V
+like L2N), vio L3N, v_custom1 L5N 2.8 V; the focus motor and OIS (vaf L7N)
+are not driven yet.
+
+The second CCI and QUP I2C9 shift the I2C bus numbers: the subdevs are
+`lyt808 0-001a` (ultra-wide), `1-001a` (main), `2-0010` (tele) and `4-0010`
+(front).
 
 ## Notes and gotchas
 

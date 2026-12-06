@@ -19,16 +19,20 @@ pub struct Sensor {
     h: usize,
     /// frame length for 30 fps: the table's lines times 8 (240 fps) or 4 (120 fps)
     fll: i64,
-    /// analogue gain code at 16x: base - base / gain
+    /// highest analogue gain code
     gain_max: i64,
     /// mounted the other way round (rotation 270): preview mirrored like a selfie
     front: bool,
+    /// OmniVision: GBRG Bayer order, gain code 256 * gain. Sony: RGGB, code
+    /// base - base / gain with gain_max at 16x.
+    ov: bool,
 }
 
-pub static SENSORS: [Sensor; 3] = [
-    Sensor { entity: "lyt808 1-001a", phy: "msm_csiphy1", lens: Some("ak7375 1-000c"), w: 2048, h: 1152, fll: 1212 * 8, gain_max: 15360, front: false },
-    Sensor { entity: "lyt808 0-001a", phy: "msm_csiphy2", lens: None, w: 1920, h: 1080, fll: 1142 * 8, gain_max: 960, front: false },
-    Sensor { entity: "lyt808 2-0010", phy: "msm_csiphy4", lens: None, w: 1920, h: 1080, fll: 1302 * 4, gain_max: 960, front: true },
+pub static SENSORS: [Sensor; 4] = [
+    Sensor { entity: "lyt808 1-001a", phy: "msm_csiphy1", lens: Some("ak7375 1-000c"), w: 2048, h: 1152, fll: 1212 * 8, gain_max: 15360, front: false, ov: false },
+    Sensor { entity: "lyt808 0-001a", phy: "msm_csiphy2", lens: None, w: 1920, h: 1080, fll: 1142 * 8, gain_max: 960, front: false, ov: false },
+    Sensor { entity: "lyt808 2-0010", phy: "msm_csiphy0", lens: None, w: 1920, h: 1080, fll: 1428 * 8, gain_max: 0xf80, front: false, ov: true },
+    Sensor { entity: "lyt808 4-0010", phy: "msm_csiphy4", lens: None, w: 1920, h: 1080, fll: 1302 * 4, gain_max: 960, front: true, ov: false },
 ];
 
 /// preview size, portrait
@@ -81,7 +85,8 @@ pub fn start(idx: usize) -> Result<(Camera, Channel<Vec<u8>>), String> {
     let m = ["media-ctl", "-d", "/dev/media0"];
     run(&[m[0], m[1], m[2], "-r"])?;
     run(&[m[0], m[1], m[2], "-l", &format!(r#""{}":1->"msm_csid0":0[1],"msm_csid0":1->"msm_vfe0_rdi0":0[1]"#, c.phy)])?;
-    let f = format!("SRGGB10_1X10/{w}x{h} field:none");
+    let (code, fourcc) = if c.ov { ("SGBRG10_1X10", "pGAA") } else { ("SRGGB10_1X10", "pRAA") };
+    let f = format!("{code}/{w}x{h} field:none");
     let pads = [format!(r#""{}":0"#, c.entity), format!(r#""{}":0"#, c.phy), r#""msm_csid0":0"#.into(), r#""msm_csid0":1"#.into(), r#""msm_vfe0_rdi0":0"#.into()];
     let fmts: Vec<String> = pads.iter().map(|p| format!("{p}[fmt:{f}]")).collect();
     run(&[m[0], m[1], m[2], "-V", &fmts.join(",")])?;
@@ -90,7 +95,7 @@ pub fn start(idx: usize) -> Result<(Camera, Channel<Vec<u8>>), String> {
     set(&sensor, &format!("vertical_blanking={}", c.fll - h as i64));
 
     let mut child = Command::new("v4l2-ctl")
-        .args(["-d", &ent("msm_vfe0_video0")?, &format!("--set-fmt-video=width={w},height={h},pixelformat=pRAA")])
+        .args(["-d", &ent("msm_vfe0_video0")?, &format!("--set-fmt-video=width={w},height={h},pixelformat={fourcc}")])
         .args(["--stream-mmap", "--stream-count=0", "--stream-to=-"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -106,6 +111,9 @@ pub fn start(idx: usize) -> Result<(Camera, Channel<Vec<u8>>), String> {
 struct Loop {
     c: &'static Sensor,
     stride: usize,
+    /// rows used: GBRG frames start one row down, where they read RGGB
+    h: usize,
+    skip: usize,
     sensor: String,
     lens: Option<String>,
     exp: i64,
@@ -120,7 +128,10 @@ struct Loop {
 
 impl Loop {
     fn new(c: &'static Sensor, sensor: String, lens: Option<String>) -> Self {
-        Loop { c, stride: c.w * 10 / 8, sensor, lens, exp: 1000, gain: 0, wb: [1.0; 3], wait: 0, af: vec![], af_best: (-1.0, 0), af_fine: false }
+        let stride = c.w * 10 / 8;
+        let gain = if c.ov { 256 } else { 0 };
+        let (h, skip) = if c.ov { (c.h - 2, stride) } else { (c.h, 0) };
+        Loop { c, stride, h, skip, sensor, lens, exp: 1000, gain, wb: [1.0; 3], wait: 0, af: vec![], af_best: (-1.0, 0), af_fine: false }
     }
 
     fn run(mut self, mut out: impl Read, tx: channel::Sender<Vec<u8>>, cmd: mpsc::Receiver<Cmd>) {
@@ -128,13 +139,14 @@ impl Loop {
         let mut n = 0u32;
         while out.read_exact(&mut raw).is_ok() {
             n += 1;
-            if tx.send(self.preview(&raw)).is_err() {
+            let raw = &raw[self.skip..];
+            if tx.send(self.preview(raw)).is_err() {
                 return;
             }
             while let Ok(c) = cmd.try_recv() {
                 match c {
                     Cmd::Focus => self.start_af(),
-                    Cmd::Shoot(path) => self.shoot(&raw, &path),
+                    Cmd::Shoot(path) => self.shoot(raw, &path),
                 }
             }
             if n == 20 {
@@ -143,9 +155,9 @@ impl Loop {
             if self.wait > 0 {
                 self.wait -= 1;
             } else if !self.af.is_empty() {
-                self.step_af(&raw);
+                self.step_af(raw);
             } else {
-                self.meter(&raw);
+                self.meter(raw);
             }
         }
         eprintln!("camera: stream ended");
@@ -157,7 +169,7 @@ impl Loop {
     }
 
     fn meter(&mut self, raw: &[u8]) {
-        let (w, h) = (self.c.w, self.c.h);
+        let (w, h) = (self.c.w, self.h);
         let (mut s, mut cnt) = ([0f32; 3], 0f32);
         // start on an even row and column: an R pixel of the RGGB quad
         for y in (h / 8 & !1..h * 7 / 8).step_by(16) {
@@ -175,10 +187,11 @@ impl Loop {
             return;
         }
         let base = (self.c.gain_max * 16 / 15) as f64;
-        let total = self.exp as f64 * base / (base - self.gain as f64) * ratio;
+        let again = |code: i64| if self.c.ov { code as f64 / 256.0 } else { base / (base - code as f64) };
+        let total = self.exp as f64 * again(self.gain) * ratio;
         let exp = (total as i64).clamp(8, self.c.fll - 48);
         let again = (total / exp as f64).max(1.0);
-        let gain = ((base - base / again) as i64).min(self.c.gain_max);
+        let gain = if self.c.ov { (again * 256.0) as i64 } else { (base - base / again) as i64 }.min(self.c.gain_max);
         if (exp, gain) != (self.exp, self.gain) {
             (self.exp, self.gain) = (exp, gain);
             set(&self.sensor, &format!("exposure={exp},analogue_gain={gain}"));
@@ -248,7 +261,7 @@ impl Loop {
         let flip = self.c.front;
         let qxs: Vec<usize> = (0..ph).map(|y| if flip { ph - 1 - y } else { y } * self.c.w / 2 / ph).collect();
         for ox in 0..pw {
-            let qy = (pw - 1 - ox) * self.c.h / 2 / pw;
+            let qy = (pw - 1 - ox) * self.h / 2 / pw;
             let r0 = &raw[2 * qy * st..][..st];
             let r1 = &raw[(2 * qy + 1) * st..][..st];
             for (qxi, &qx) in qxs.iter().enumerate() {
@@ -269,7 +282,7 @@ impl Loop {
             let b = x / 4 * 5;
             (((r[b + x % 4] as u16) << 2) | ((r[b + 4] as u16 >> (2 * (x % 4))) & 3)) as f32
         };
-        let (w, h, st) = (self.c.w, self.c.h, self.stride);
+        let (w, h, st) = (self.c.w, self.h, self.stride);
         let (pw, ph) = (h / 2, w / 2);
         let mut px = vec![255u8; pw * ph * 4];
         let ch = |v: f32, c: usize| ((((v - BLACK) * self.wb[c]) / WHITE).clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8;
@@ -294,7 +307,7 @@ impl Loop {
 impl Loop {
     /// Laplacian energy of green in the middle of the frame.
     fn sharpness(&self, raw: &[u8]) -> f64 {
-        let (w, h) = (self.c.w, self.c.h);
+        let (w, h) = (self.c.w, self.h);
         let g = |x: usize, y: usize| self.px(raw, 2 * x + 1, 2 * y) as f64;
         let mut s = 0.0;
         for y in (h / 2 * 3 / 8..h / 2 * 5 / 8).step_by(2) {

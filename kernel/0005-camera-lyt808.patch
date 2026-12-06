@@ -1,5 +1,5 @@
 diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
-index 5c52007f9..a44019e9a 100644
+index 5c52007f9..f58eeefda 100644
 --- a/drivers/media/i2c/Kconfig
 +++ b/drivers/media/i2c/Kconfig
 @@ -137,6 +137,14 @@ config VIDEO_HI847
@@ -7,12 +7,12 @@ index 5c52007f9..a44019e9a 100644
            module will be called hi847.
  
 +config VIDEO_LYT808
-+	tristate "Sony LYT-808, IMX581 and IMX615 sensor support"
++	tristate "Sony LYT-808, IMX581, IMX615 and OmniVision OV64B40 sensor support"
 +	depends on OF && I2C
 +	select V4L2_CCI_I2C
 +	help
-+	  Sony LYT-808, IMX581 and IMX615 image sensors: the OnePlus 12
-+	  main, ultra-wide and front cameras.
++	  Sony LYT-808, IMX581, IMX615 and OmniVision OV64B40 image sensors:
++	  the OnePlus 12 main, ultra-wide, front and tele cameras.
 +
  config VIDEO_IMX111
  	tristate "Sony IMX111 sensor support"
@@ -43,14 +43,15 @@ index 9a2432cea..31b7d217c 100644
  	{ /* sentinel */ }
 diff --git a/drivers/media/i2c/lyt808.c b/drivers/media/i2c/lyt808.c
 new file mode 100644
-index 000000000..ca95394df
+index 000000000..53500e999
 --- /dev/null
 +++ b/drivers/media/i2c/lyt808.c
-@@ -0,0 +1,497 @@
+@@ -0,0 +1,521 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
-+ * Sony LYT-808, IMX581 and IMX615 image sensors (OnePlus 12 main, ultra-wide
-+ * and front cameras). They share the CCS-style exposure and gain registers.
++ * Sony LYT-808, IMX581, IMX615 and OmniVision OV64B40 image sensors (OnePlus
++ * 12 main, ultra-wide, front and tele cameras). Only the ID, frame length,
++ * exposure and gain registers differ between them.
 + *
 + * One RAW10 mode each. The register tables and mode geometry are not in the
 + * driver: they come from the phone's own CamX sensor modules, converted by
@@ -71,25 +72,27 @@ index 000000000..ca95394df
 +#include <media/v4l2-fwnode.h>
 +#include <media/v4l2-subdev.h>
 +
-+#define LYT808_REG_ID		CCI_REG16(0x0016)
-+#define LYT808_REG_MODE_SELECT	CCI_REG8(0x0100)
-+#define LYT808_REG_FLL		CCI_REG16(0x0340)
-+#define LYT808_REG_EXPOSURE	CCI_REG16(0x0202)
-+#define LYT808_REG_AGAIN	CCI_REG16(0x0204)
-+#define LYT808_REG_DGAIN	CCI_REG16(0x020e)
++#define LYT808_REG_MODE_SELECT	CCI_REG8(0x0100)	/* Sony and OmniVision alike */
 +
 +#define LYT808_EXPOSURE_MARGIN	48
-+#define LYT808_CODE		MEDIA_BUS_FMT_SRGGB10_1X10
 +#define LYT808_FW_MAGIC		"SONYCAM\2"
 +#define LYT808_FW_HDR		24	/* magic, counts, width, height, fll, line_ps */
 +
 +struct lyt808_chip {
 +	const char *name;
 +	const char *fw;
-+	u16 id;
-+	u16 again_max;	/* base - base / gain at 16x */
++	u32 id_reg, id;
++	u32 fll_reg, exposure_reg, again_reg, dgain_reg;	/* dgain_reg 0: none */
++	u16 again_min, again_max;
++	u32 code;	/* RAW10 Bayer order */
 +	const char * const *supplies;
 +};
++
++/* CCS-style: gain code base - base / gain, digital gain 8.8 */
++#define SONY_REGS .id_reg = CCI_REG16(0x0016), .fll_reg = CCI_REG16(0x0340), \
++	.exposure_reg = CCI_REG16(0x0202), .again_reg = CCI_REG16(0x0204), \
++	.dgain_reg = CCI_REG16(0x020e), .again_min = 0, \
++	.code = MEDIA_BUS_FMT_SRGGB10_1X10
 +
 +/* in power-up order: stock powers the rear sensors vio first, the front one last */
 +static const char * const lyt808_supplies[] = { "vio", "vana", "vana2", "vdig" };
@@ -230,7 +233,7 @@ index 000000000..ca95394df
 +	*f = (struct v4l2_mbus_framefmt) {
 +		.width = s->width,
 +		.height = s->height,
-+		.code = LYT808_CODE,
++		.code = s->chip->code,
 +		.field = V4L2_FIELD_NONE,
 +		.colorspace = V4L2_COLORSPACE_RAW,
 +		.ycbcr_enc = V4L2_YCBCR_ENC_601,
@@ -262,7 +265,7 @@ index 000000000..ca95394df
 +{
 +	if (code->index)
 +		return -EINVAL;
-+	code->code = LYT808_CODE;
++	code->code = to_lyt808(sd)->chip->code;
 +	return 0;
 +}
 +
@@ -270,7 +273,7 @@ index 000000000..ca95394df
 +				  struct v4l2_subdev_state *state,
 +				  struct v4l2_subdev_frame_size_enum *fse)
 +{
-+	if (fse->index || fse->code != LYT808_CODE)
++	if (fse->index || fse->code != to_lyt808(sd)->chip->code)
 +		return -EINVAL;
 +	fse->min_width = fse->max_width = to_lyt808(sd)->width;
 +	fse->min_height = fse->max_height = to_lyt808(sd)->height;
@@ -316,16 +319,16 @@ index 000000000..ca95394df
 +
 +	switch (ctrl->id) {
 +	case V4L2_CID_VBLANK:
-+		cci_write(s->regmap, LYT808_REG_FLL, s->height + ctrl->val, &ret);
++		cci_write(s->regmap, s->chip->fll_reg, s->height + ctrl->val, &ret);
 +		break;
 +	case V4L2_CID_EXPOSURE:
-+		cci_write(s->regmap, LYT808_REG_EXPOSURE, ctrl->val, &ret);
++		cci_write(s->regmap, s->chip->exposure_reg, ctrl->val, &ret);
 +		break;
 +	case V4L2_CID_ANALOGUE_GAIN:
-+		cci_write(s->regmap, LYT808_REG_AGAIN, ctrl->val, &ret);
++		cci_write(s->regmap, s->chip->again_reg, ctrl->val, &ret);
 +		break;
 +	case V4L2_CID_DIGITAL_GAIN:
-+		cci_write(s->regmap, LYT808_REG_DGAIN, ctrl->val, &ret);
++		cci_write(s->regmap, s->chip->dgain_reg, ctrl->val, &ret);
 +		break;
 +	}
 +	pm_runtime_put(s->dev);
@@ -361,8 +364,10 @@ index 000000000..ca95394df
 +	s->exposure = v4l2_ctrl_new_std(h, ops, V4L2_CID_EXPOSURE, 8,
 +					s->fll - LYT808_EXPOSURE_MARGIN, 1,
 +					min(1000, s->fll - LYT808_EXPOSURE_MARGIN));
-+	v4l2_ctrl_new_std(h, ops, V4L2_CID_ANALOGUE_GAIN, 0, s->chip->again_max, 1, 0);
-+	v4l2_ctrl_new_std(h, ops, V4L2_CID_DIGITAL_GAIN, 0x100, 0xfff, 1, 0x100);
++	v4l2_ctrl_new_std(h, ops, V4L2_CID_ANALOGUE_GAIN, s->chip->again_min,
++			  s->chip->again_max, 1, s->chip->again_min);
++	if (s->chip->dgain_reg)
++		v4l2_ctrl_new_std(h, ops, V4L2_CID_DIGITAL_GAIN, 0x100, 0xfff, 1, 0x100);
 +
 +	ret = v4l2_fwnode_device_parse(s->dev, &props);
 +	if (ret)
@@ -452,7 +457,7 @@ index 000000000..ca95394df
 +		ret = lyt808_power_on(dev);
 +		if (ret)
 +			return dev_err_probe(dev, ret, "power on\n");
-+		ret = cci_read(s->regmap, LYT808_REG_ID, &id, NULL);
++		ret = cci_read(s->regmap, s->chip->id_reg, &id, NULL);
 +		if (ret != -ETIMEDOUT || i == 2)
 +			break;	/* still powered: switched off below */
 +		lyt808_power_off(dev);
@@ -516,14 +521,32 @@ index 000000000..ca95394df
 +
 +static DEFINE_RUNTIME_DEV_PM_OPS(lyt808_pm_ops, lyt808_power_off, lyt808_power_on, NULL);
 +
-+static const struct lyt808_chip lyt808_chip = { "LYT-808", "lyt808.bin", 0x9186, 15360, lyt808_supplies };
-+static const struct lyt808_chip imx581_chip = { "IMX581", "imx581.bin", 0x0581, 960, lyt808_supplies };
-+static const struct lyt808_chip imx615_chip = { "IMX615", "imx615.bin", 0x0615, 960, lyt808_supplies_vio_last };
++static const struct lyt808_chip lyt808_chip = {
++	"LYT-808", "lyt808.bin", .id = 0x9186, SONY_REGS, .again_max = 15360,
++	.supplies = lyt808_supplies,
++};
++static const struct lyt808_chip imx581_chip = {
++	"IMX581", "imx581.bin", .id = 0x0581, SONY_REGS, .again_max = 960,
++	.supplies = lyt808_supplies,
++};
++static const struct lyt808_chip imx615_chip = {
++	"IMX615", "imx615.bin", .id = 0x0615, SONY_REGS, .again_max = 960,
++	.supplies = lyt808_supplies_vio_last,
++};
++/* exposure in lines, analogue gain 0x100 = 1x up to 15.5x, VTS in 0x380e */
++static const struct lyt808_chip ov64b40_chip = {
++	"OV64B40", "ov64b40.bin", .id_reg = CCI_REG16(0x300b), .id = 0x6442,
++	.fll_reg = CCI_REG16(0x380e), .exposure_reg = CCI_REG24(0x3500),
++	.again_reg = CCI_REG16(0x3508), .again_min = 0x100, .again_max = 0xf80,
++	.code = MEDIA_BUS_FMT_SGBRG10_1X10,
++	.supplies = lyt808_supplies,
++};
 +
 +static const struct of_device_id lyt808_of_match[] = {
 +	{ .compatible = "sony,lyt808", .data = &lyt808_chip },
 +	{ .compatible = "sony,imx581", .data = &imx581_chip },
 +	{ .compatible = "sony,imx615", .data = &imx615_chip },
++	{ .compatible = "ovti,ov64b40", .data = &ov64b40_chip },
 +	{ }
 +};
 +MODULE_DEVICE_TABLE(of, lyt808_of_match);
@@ -539,8 +562,9 @@ index 000000000..ca95394df
 +};
 +module_i2c_driver(lyt808_driver);
 +
-+MODULE_DESCRIPTION("Sony LYT-808 / IMX581 / IMX615 image sensor driver");
++MODULE_DESCRIPTION("Sony LYT-808 / IMX581 / IMX615, OmniVision OV64B40 sensor driver");
 +MODULE_FIRMWARE("lyt808.bin");
 +MODULE_FIRMWARE("imx581.bin");
 +MODULE_FIRMWARE("imx615.bin");
++MODULE_FIRMWARE("ov64b40.bin");
 +MODULE_LICENSE("GPL");
