@@ -159,8 +159,9 @@ impl Loop {
     fn meter(&mut self, raw: &[u8]) {
         let (w, h) = (self.c.w, self.c.h);
         let (mut s, mut cnt) = ([0f32; 3], 0f32);
-        for y in (h / 8..h * 7 / 8).step_by(16) {
-            for x in (w / 8..w * 7 / 8).step_by(16) {
+        // start on an even row and column: an R pixel of the RGGB quad
+        for y in (h / 8 & !1..h * 7 / 8).step_by(16) {
+            for x in (w / 8 & !1..w * 7 / 8).step_by(16) {
                 s[0] += self.px(raw, x, y) - BLACK;
                 s[1] += self.px(raw, x + 1, y) - BLACK;
                 s[2] += self.px(raw, x + 1, y + 1) - BLACK;
