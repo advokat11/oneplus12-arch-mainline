@@ -86,6 +86,11 @@ From a running Arch system: `systemctl reboot --reboot-argument=bootloader`.
 
 ## Compositor
 
+The system is meant to be modular: glass is only the compositor and shell,
+every app is a separate Wayland client found through its `.desktop` file, and
+hardware sits behind system services. [ARCHITECTURE.md](ARCHITECTURE.md) has
+the rules, how to write an app for the launcher, and what still breaks them.
+
 `compositor/` is glass, a phone compositor on Smithay that draws the shell
 itself, so nothing goes through a toolkit. It opens `/dev/dri/card1` through
 seatd, runs the panel's preferred mode (1440x3168 @ 120 Hz, scale 3), maps
