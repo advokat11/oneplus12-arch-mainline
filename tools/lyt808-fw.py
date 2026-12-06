@@ -19,7 +19,9 @@ import sys
 SENSORS = {
     "lyt808": ("sunny_lyt808", (2048, 1152, 5488)),  # 4x4 binned 16:9, 240 fps
     "imx581": ("qtech_imx581", (1920, 1080, 5376)),  # 4x4 binned 16:9, 240 fps
-    "imx615": ("qtech_imx615", (1920, 1080, 3768)),  # 2x2 binned 16:9, 120 fps
+    # 2x2 binned 16:9, 120 fps. The Fab2 table adds 0x574b/0x5765; without
+    # them this phone's IMX615 reads out nothing but black level.
+    "imx615": ("qtech_imx615_Fab2", (1920, 1080, 3768)),
 }
 
 

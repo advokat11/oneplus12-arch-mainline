@@ -259,17 +259,53 @@ s += """
 	regulator-max-microvolt = <2800000>;
 };
 
+/* L2N at 1.104 V (as L2M) resets the whole phone the moment it is enabled;
+ * 1.096 V is fine. */
 &vreg_l2n_1p056 {
-	regulator-min-microvolt = <1104000>;
-	regulator-max-microvolt = <1104000>;
+	regulator-min-microvolt = <1096000>;
+	regulator-max-microvolt = <1096000>;
+};
+
+/* Sensor vdig rails: MTP lets consumers set the load, and with none declared
+ * the LDO may sit in LPM while a sensor pulls hundreds of mA (stock votes
+ * 1.2 A). Keep the camera vdig rails in HPM. */
+&vreg_l1m_1p1 {
+	/delete-property/ regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_HPM>;
+};
+
+&vreg_l2m_1p056 {
+	/delete-property/ regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_HPM>;
+};
+
+&vreg_l1n_1p1 {
+	/delete-property/ regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_HPM>;
+};
+
+&vreg_l2n_1p056 {
+	/delete-property/ regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_HPM>;
+};
+
+&gpi_dma2 {
+	status = "okay";
+};
+
+&qupv3_id_1 {
+	status = "okay";
 };
 
 &i2c9 {
 	clock-frequency = <1000000>;
+	status = "okay";
 
 	camera@10 {
 		compatible = "sony,imx615";
 		reg = <0x10>;
+		/* stock cam_clk-supply: CCI sensors get it through the CCI */
+		power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
 		clocks = <&camcc CAM_CC_MCLK4_CLK>;
 		assigned-clocks = <&camcc CAM_CC_MCLK4_CLK>;
 		assigned-clock-rates = <19200000>;
@@ -287,6 +323,7 @@ s += """
 				data-lanes = <1 2 3 4>;
 				/* CamX: 889.6 Mbps per lane */
 				link-frequencies = /bits/ 64 <444800000>;
+				remote-endpoint = <&csiphy4_ep>;
 			};
 		};
 	};
@@ -314,6 +351,13 @@ s += """
 				bus-type = <1>; /* MEDIA_BUS_TYPE_CSI2_CPHY */
 				data-lanes = <0 1 2>;
 				remote-endpoint = <&imx581_ep>;
+			};
+		};
+
+		port@4 {
+			csiphy4_ep: endpoint {
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&imx615_ep>;
 			};
 		};
 	};

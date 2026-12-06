@@ -25,7 +25,8 @@ Goal: an Omarchy-like Hyprland desktop on the phone.
 | Bluetooth (WCN7850 UART) | not yet (no reply from the chip) |
 | Main camera (Sony LYT-808, C-PHY 3 trios on CSIPHY1) | photos: 2048x1152 RAW10, exposure/gain controls, AK7316 focus, `tools/camshot.py` (no ISP, no OIS yet) |
 | Ultra-wide camera (Sony IMX581, C-PHY 3 trios on CSIPHY2) | raw frames 1920x1080, in the compositor camera |
-| Front (IMX615) and tele (OV64B40) cameras | not yet: the front camera's QUP I2C9 hangs the boot so far |
+| Front camera (Sony IMX615, D-PHY 4 lanes on CSIPHY4, QUP I2C9) | raw frames 1920x1080, in the compositor camera (mirrored preview) |
+| Tele camera (OmniVision OV64B40) | not yet |
 | Audio, keys (gpio-keys EPERM), modem, sensors | not yet |
 
 ## Layout
@@ -37,7 +38,7 @@ kernel/   patches against v7.3-rc7 (git format-patch) and waffle_defconfig
             0003-waffle      OnePlus 12 DT (generated) + panel-oneplus-waffle driver
             0004-touch       synaptics_tcm_spi driver + S3910 node on SPI4
             0005-camera-lyt808  lyt808 driver: LYT-808, IMX581, IMX615 (plain diff, git apply)
-            0006-camss-cphy-sm8650  C-PHY for the SM8650 CSIPHY/CSID (plain diff, git apply)
+            0006-camss-cphy-sm8650  C-PHY for the SM8650 CSIPHY/CSID, CAMNOC NRT clock (plain diff, git apply)
 build/    mkwaffle.py   generates sm8650-oneplus-waffle.dts from caihong
           mkpanel.py    turns the lmdpdg-generated driver into panel-oneplus-waffle.c
           mkimages.sh   builds boot / init_boot / vendor_boot / dtbo images
@@ -95,7 +96,7 @@ status bar and shade as SVG (resvg) once, then only moves textures on the GPU.
 * Tap an icon: start the app, or bring back its window.
 * Swipe up from the bottom edge inside an app: home.
 * Camera icon (shown when `/dev/media0` exists): live preview of the main
-  camera (the button right of the shutter switches to the ultra-wide) at 30 fps with auto exposure, grey-world white balance and contrast
+  camera (the button right of the shutter cycles main, ultra-wide and front) at 30 fps with auto exposure, grey-world white balance and contrast
   AF; tap the picture to refocus, the round button saves a PNG to
   `~/Pictures`, swipe up from the bottom edge to leave. The user needs the
   `video` group and v4l-utils (`media-ctl`, `v4l2-ctl`).
@@ -186,6 +187,20 @@ vana rail L4M only has 16 mV steps above 2.6 V, so it runs at 2.896 V rather
 than the stock 2.9 V: an off-grid voltage fails the whole PMIC M regulator
 block, main camera included. The link frequencies come from the CamX
 resolution records (output pixel clock), not from the PLL registers.
+
+The front IMX615 is not on CCI but on QUP I2C9 (0x10, 1 MHz), D-PHY with 4
+lanes on CSIPHY4 (lane map 0x3210), 1920x1080 2x2 binned at 120 fps (1302
+lines of 6.4 us). Three things kept it dark:
+
+* Its vdig rail L2N resets the whole phone the moment it is enabled at the
+  1.104 V the other vdig rails run at; 1.096 V works.
+* The IFE writes nothing to memory unless `CAM_CC_CAMNOC_AXI_NRT_CLK` runs.
+  Mainline CAMSS only enables the RT CAMNOC clock; the rear cameras worked by
+  accident because the CCI driver enables the NRT clock and keeps it for its
+  1 s autosuspend. `0006` adds it as `camnoc_nrt_axi` for VFE0-2.
+* The plain `qtech_imx615` table reads out nothing but black level (exactly
+  64, no noise) on this phone; the `qtech_imx615_Fab2` table, which adds
+  0x574b and 0x5765, gives pictures, so `lyt808-fw.py` uses that one.
 
 ## Notes and gotchas
 

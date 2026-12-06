@@ -1,4 +1,4 @@
-//! Rear camera preview: sensor -> csiphyN -> csid0 -> vfe0 rdi0, RAW10.
+//! Camera preview: sensor -> csiphyN -> csid0 -> vfe0 rdi0, RAW10.
 //!
 //! A thread reads frames from `v4l2-ctl --stream-to=-`, debayers them to a
 //! portrait 576x1024 RGBA preview (2x2 bins, 8 MSBs), meters exposure and
@@ -17,15 +17,18 @@ pub struct Sensor {
     lens: Option<&'static str>,
     w: usize,
     h: usize,
-    /// frame length for 30 fps: the 240 fps tables' lines times 8
+    /// frame length for 30 fps: the table's lines times 8 (240 fps) or 4 (120 fps)
     fll: i64,
     /// analogue gain code at 16x: base - base / gain
     gain_max: i64,
+    /// mounted the other way round (rotation 270): preview mirrored like a selfie
+    front: bool,
 }
 
-pub static SENSORS: [Sensor; 2] = [
-    Sensor { entity: "lyt808 1-001a", phy: "msm_csiphy1", lens: Some("ak7375 1-000c"), w: 2048, h: 1152, fll: 1212 * 8, gain_max: 15360 },
-    Sensor { entity: "lyt808 0-001a", phy: "msm_csiphy2", lens: None, w: 1920, h: 1080, fll: 1142 * 8, gain_max: 960 },
+pub static SENSORS: [Sensor; 3] = [
+    Sensor { entity: "lyt808 1-001a", phy: "msm_csiphy1", lens: Some("ak7375 1-000c"), w: 2048, h: 1152, fll: 1212 * 8, gain_max: 15360, front: false },
+    Sensor { entity: "lyt808 0-001a", phy: "msm_csiphy2", lens: None, w: 1920, h: 1080, fll: 1142 * 8, gain_max: 960, front: false },
+    Sensor { entity: "lyt808 2-0010", phy: "msm_csiphy4", lens: None, w: 1920, h: 1080, fll: 1302 * 4, gain_max: 960, front: true },
 ];
 
 /// preview size, portrait
@@ -234,13 +237,15 @@ impl Loop {
         l
     }
 
-    /// 2x2 bins rotated a quarter turn clockwise (the sensors are mounted
-    /// sideways), nearest-sampled to the preview size.
+    /// 2x2 bins rotated a quarter turn clockwise (the rear sensors are mounted
+    /// sideways), nearest-sampled to the preview size. The front sensor is
+    /// mounted the other way: counter-clockwise, then mirrored.
     fn preview(&self, raw: &[u8]) -> Vec<u8> {
         let l = self.lut(1.0);
         let (pw, ph, st) = (PW as usize, PH as usize, self.stride);
         let mut px = vec![255u8; pw * ph * 4];
-        let qxs: Vec<usize> = (0..ph).map(|y| y * self.c.w / 2 / ph).collect();
+        let flip = self.c.front;
+        let qxs: Vec<usize> = (0..ph).map(|y| if flip { ph - 1 - y } else { y } * self.c.w / 2 / ph).collect();
         for ox in 0..pw {
             let qy = (pw - 1 - ox) * self.c.h / 2 / pw;
             let r0 = &raw[2 * qy * st..][..st];
@@ -271,7 +276,7 @@ impl Loop {
             let r0 = &raw[2 * qy * st..][..st];
             let r1 = &raw[(2 * qy + 1) * st..][..st];
             for qx in 0..w / 2 {
-                let d = (qx * pw + pw - 1 - qy) * 4;
+                let d = if self.c.front { ((ph - 1 - qx) * pw + qy) * 4 } else { (qx * pw + pw - 1 - qy) * 4 };
                 px[d] = ch(full(r0, 2 * qx), 0);
                 px[d + 1] = ch((full(r0, 2 * qx + 1) + full(r1, 2 * qx)) / 2.0, 1);
                 px[d + 2] = ch(full(r1, 2 * qx + 1), 2);

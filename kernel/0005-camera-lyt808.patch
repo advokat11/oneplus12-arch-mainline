@@ -43,10 +43,10 @@ index 9a2432cea..31b7d217c 100644
  	{ /* sentinel */ }
 diff --git a/drivers/media/i2c/lyt808.c b/drivers/media/i2c/lyt808.c
 new file mode 100644
-index 000000000..63accc936
+index 000000000..ca95394df
 --- /dev/null
 +++ b/drivers/media/i2c/lyt808.c
-@@ -0,0 +1,495 @@
+@@ -0,0 +1,497 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Sony LYT-808, IMX581 and IMX615 image sensors (OnePlus 12 main, ultra-wide
@@ -88,10 +88,12 @@ index 000000000..63accc936
 +	const char *fw;
 +	u16 id;
 +	u16 again_max;	/* base - base / gain at 16x */
++	const char * const *supplies;
 +};
 +
-+/* in power-up order */
++/* in power-up order: stock powers the rear sensors vio first, the front one last */
 +static const char * const lyt808_supplies[] = { "vio", "vana", "vana2", "vdig" };
++static const char * const lyt808_supplies_vio_last[] = { "vana", "vana2", "vdig", "vio" };
 +
 +struct lyt808 {
 +	struct device *dev;
@@ -428,7 +430,7 @@ index 000000000..63accc936
 +	if (IS_ERR(s->reset))
 +		return dev_err_probe(dev, PTR_ERR(s->reset), "no reset gpio\n");
 +	for (i = 0; i < ARRAY_SIZE(lyt808_supplies); i++)
-+		s->supplies[i].supply = lyt808_supplies[i];
++		s->supplies[i].supply = s->chip->supplies[i];
 +	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(s->supplies), s->supplies);
 +	if (ret)
 +		return dev_err_probe(dev, ret, "no supplies\n");
@@ -514,9 +516,9 @@ index 000000000..63accc936
 +
 +static DEFINE_RUNTIME_DEV_PM_OPS(lyt808_pm_ops, lyt808_power_off, lyt808_power_on, NULL);
 +
-+static const struct lyt808_chip lyt808_chip = { "LYT-808", "lyt808.bin", 0x9186, 15360 };
-+static const struct lyt808_chip imx581_chip = { "IMX581", "imx581.bin", 0x0581, 960 };
-+static const struct lyt808_chip imx615_chip = { "IMX615", "imx615.bin", 0x0615, 960 };
++static const struct lyt808_chip lyt808_chip = { "LYT-808", "lyt808.bin", 0x9186, 15360, lyt808_supplies };
++static const struct lyt808_chip imx581_chip = { "IMX581", "imx581.bin", 0x0581, 960, lyt808_supplies };
++static const struct lyt808_chip imx615_chip = { "IMX615", "imx615.bin", 0x0615, 960, lyt808_supplies_vio_last };
 +
 +static const struct of_device_id lyt808_of_match[] = {
 +	{ .compatible = "sony,lyt808", .data = &lyt808_chip },

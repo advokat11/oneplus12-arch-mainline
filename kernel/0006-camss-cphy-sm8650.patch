@@ -1,3 +1,27 @@
+diff --git a/arch/arm64/boot/dts/qcom/sm8650.dtsi b/arch/arm64/boot/dts/qcom/sm8650.dtsi
+index b679fd8af..db4caf7f3 100644
+--- a/arch/arm64/boot/dts/qcom/sm8650.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8650.dtsi
+@@ -5515,7 +5515,8 @@ camss: isp@acb6000 {
+ 				 <&camcc CAM_CC_IFE_LITE_CLK>,
+ 				 <&camcc CAM_CC_IFE_LITE_AHB_CLK>,
+ 				 <&camcc CAM_CC_IFE_LITE_CPHY_RX_CLK>,
+-				 <&camcc CAM_CC_IFE_LITE_CSID_CLK>;
++				 <&camcc CAM_CC_IFE_LITE_CSID_CLK>,
++				 <&camcc CAM_CC_CAMNOC_AXI_NRT_CLK>;
+ 			clock-names = "camnoc_axi",
+ 				      "cpas_ahb",
+ 				      "cpas_fast_ahb",
+@@ -5548,7 +5549,8 @@ camss: isp@acb6000 {
+ 				      "vfe_lite",
+ 				      "vfe_lite_ahb",
+ 				      "vfe_lite_cphy_rx",
+-				      "vfe_lite_csid";
++				      "vfe_lite_csid",
++				      "camnoc_nrt_axi";
+ 
+ 			interrupts = <GIC_SPI 601 IRQ_TYPE_EDGE_RISING 0>,
+ 				     <GIC_SPI 603 IRQ_TYPE_EDGE_RISING 0>,
 diff --git a/drivers/media/platform/qcom/camss/camss-csid-gen3.c b/drivers/media/platform/qcom/camss/camss-csid-gen3.c
 index 0fdbf75fb..aaf616d9c 100644
 --- a/drivers/media/platform/qcom/camss/camss-csid-gen3.c
@@ -673,10 +697,61 @@ index 9d9657b82..dd8d384d0 100644
  	struct csiphy_lane *data;
  	struct csiphy_lane clk;
 diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
-index 2123f6388..1a63a0637 100644
+index 2123f6388..e939e4303 100644
 --- a/drivers/media/platform/qcom/camss/camss.c
 +++ b/drivers/media/platform/qcom/camss/camss.c
-@@ -4754,11 +4754,9 @@ static int camss_parse_endpoint_node(struct device *dev,
+@@ -3516,7 +3516,7 @@ static const struct camss_subdev_resources vfe_res_sm8650[] = {
+ 		.regulators = { },
+ 		.clock = { "gcc_axi_hf", "cpas_ahb", "cpas_fast_ahb",
+ 			   "camnoc_axi", "vfe0_fast_ahb", "vfe0", "cpas_vfe0",
+-			   "qdss_debug_xo",
++			   "qdss_debug_xo", "camnoc_nrt_axi",
+ 		},
+ 		.clock_rate = {	{ 0 },
+ 				{ 80000000 },
+@@ -3526,6 +3526,7 @@ static const struct camss_subdev_resources vfe_res_sm8650[] = {
+ 				{ 466000000, 594000000, 675000000, 785000000 },
+ 				{ 0 },
+ 				{ 0 },
++				{ 0 },
+ 		},
+ 		.reg = { "vfe0" },
+ 		.interrupt = { "vfe0" },
+@@ -3543,7 +3544,7 @@ static const struct camss_subdev_resources vfe_res_sm8650[] = {
+ 		.regulators = { },
+ 		.clock = { "gcc_axi_hf", "cpas_ahb", "cpas_fast_ahb",
+ 			   "camnoc_axi", "vfe1_fast_ahb", "vfe1", "cpas_vfe1",
+-			   "qdss_debug_xo",
++			   "qdss_debug_xo", "camnoc_nrt_axi",
+ 		},
+ 		.clock_rate = {	{ 0 },
+ 				{ 80000000 },
+@@ -3553,6 +3554,7 @@ static const struct camss_subdev_resources vfe_res_sm8650[] = {
+ 				{ 466000000, 594000000, 675000000, 785000000 },
+ 				{ 0 },
+ 				{ 0 },
++				{ 0 },
+ 		},
+ 		.reg = { "vfe1" },
+ 		.interrupt = { "vfe1" },
+@@ -3570,7 +3572,7 @@ static const struct camss_subdev_resources vfe_res_sm8650[] = {
+ 		.regulators = { },
+ 		.clock = { "gcc_axi_hf", "cpas_ahb", "cpas_fast_ahb",
+ 			   "camnoc_axi", "vfe2_fast_ahb", "vfe2", "cpas_vfe2",
+-			   "qdss_debug_xo",
++			   "qdss_debug_xo", "camnoc_nrt_axi",
+ 		},
+ 		.clock_rate = { { 0 },
+ 				{ 80000000 },
+@@ -3580,6 +3582,7 @@ static const struct camss_subdev_resources vfe_res_sm8650[] = {
+ 				{ 466000000, 594000000, 675000000, 785000000 },
+ 				{ 0 },
+ 				{ 0 },
++				{ 0 },
+ 		},
+ 		.reg = { "vfe2" },
+ 		.interrupt = { "vfe2" },
+@@ -4754,11 +4757,9 @@ static int camss_parse_endpoint_node(struct device *dev,
  	if (ret)
  		return ret;
  
@@ -691,7 +766,7 @@ index 2123f6388..1a63a0637 100644
  		dev_err(dev, "Unsupported bus type %d\n", vep.bus_type);
  		return -EINVAL;
  	}
-@@ -4766,6 +4764,7 @@ static int camss_parse_endpoint_node(struct device *dev,
+@@ -4766,6 +4767,7 @@ static int camss_parse_endpoint_node(struct device *dev,
  	csd->interface.csiphy_id = vep.base.port;
  
  	mipi_csi2 = &vep.bus.mipi_csi2;
