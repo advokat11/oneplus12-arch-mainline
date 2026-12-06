@@ -63,6 +63,11 @@ pub fn shutter_svg() -> String {
     r##"<circle cx="36" cy="36" r="33" fill="none" stroke="#fff" stroke-width="4"/><circle cx="36" cy="36" r="27" fill="#fff"/>"##.into()
 }
 
+/// Next-camera button: two arrows chasing each other round a dark disc.
+pub fn switch_svg() -> String {
+    r##"<circle cx="26" cy="26" r="25" fill="#3a3a3c"/><g fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"><path d="M15 24a11 11 0 0 1 20-6"/><path d="M37 28a11 11 0 0 1-20 6"/></g><path d="M37 12v8h-8z M15 40v-8h8z" fill="#fff"/>"##.into()
+}
+
 fn parse_desktop(id: &str, text: &str) -> Option<App> {
     let (mut name, mut name_ru, mut icon, mut exec) = (None, None, None, None);
     let mut in_entry = false;

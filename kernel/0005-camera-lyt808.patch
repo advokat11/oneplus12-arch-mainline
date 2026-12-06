@@ -1,17 +1,18 @@
 diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
-index 5c52007f9..0d7b73d0a 100644
+index 5c52007f9..a44019e9a 100644
 --- a/drivers/media/i2c/Kconfig
 +++ b/drivers/media/i2c/Kconfig
-@@ -137,6 +137,13 @@ config VIDEO_HI847
+@@ -137,6 +137,14 @@ config VIDEO_HI847
            To compile this driver as a module, choose M here: the
            module will be called hi847.
  
 +config VIDEO_LYT808
-+	tristate "Sony LYT-808 sensor support"
++	tristate "Sony LYT-808, IMX581 and IMX615 sensor support"
 +	depends on OF && I2C
 +	select V4L2_CCI_I2C
 +	help
-+	  Sony LYT-808 image sensor, the OnePlus 12 main camera.
++	  Sony LYT-808, IMX581 and IMX615 image sensors: the OnePlus 12
++	  main, ultra-wide and front cameras.
 +
  config VIDEO_IMX111
  	tristate "Sony IMX111 sensor support"
@@ -42,17 +43,19 @@ index 9a2432cea..31b7d217c 100644
  	{ /* sentinel */ }
 diff --git a/drivers/media/i2c/lyt808.c b/drivers/media/i2c/lyt808.c
 new file mode 100644
-index 000000000..32d4149cb
+index 000000000..63accc936
 --- /dev/null
 +++ b/drivers/media/i2c/lyt808.c
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,495 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
-+ * Sony LYT-808 image sensor (OnePlus 12 main camera), MIPI C-PHY, 3 trios.
++ * Sony LYT-808, IMX581 and IMX615 image sensors (OnePlus 12 main, ultra-wide
++ * and front cameras). They share the CCS-style exposure and gain registers.
 + *
-+ * One mode: 2048x1152 RAW10, 4x4 binned from the 16:9 crop. The register
-+ * tables are not in the driver: they come from the phone's own CamX sensor
-+ * module, converted by tools/lyt808-fw.py into firmware file lyt808.bin.
++ * One RAW10 mode each. The register tables and mode geometry are not in the
++ * driver: they come from the phone's own CamX sensor modules, converted by
++ * tools/lyt808-fw.py into firmware files <sensor>.bin. The bus (C-PHY trios
++ * or D-PHY lanes) and link frequency come from the device tree endpoint.
 + */
 +#include <linux/clk.h>
 +#include <linux/delay.h>
@@ -69,25 +72,23 @@ index 000000000..32d4149cb
 +#include <media/v4l2-subdev.h>
 +
 +#define LYT808_REG_ID		CCI_REG16(0x0016)
-+#define LYT808_ID		0x9186
 +#define LYT808_REG_MODE_SELECT	CCI_REG8(0x0100)
 +#define LYT808_REG_FLL		CCI_REG16(0x0340)
 +#define LYT808_REG_EXPOSURE	CCI_REG16(0x0202)
 +#define LYT808_REG_AGAIN	CCI_REG16(0x0204)
 +#define LYT808_REG_DGAIN	CCI_REG16(0x020e)
 +
-+#define LYT808_VBLANK_MIN	60	/* the table's 1212 lines: 240 fps */
 +#define LYT808_EXPOSURE_MARGIN	48
-+/* line time 3.439 us (measured 239.9 fps at 1212 lines) at the C-PHY pixel rate */
-+#define LYT808_HBLANK		1401
-+#define LYT808_AGAIN_MAX	15360	/* 16384 - 16384 / gain: 16x */
-+
-+#define LYT808_WIDTH		2048
-+#define LYT808_HEIGHT		1152
 +#define LYT808_CODE		MEDIA_BUS_FMT_SRGGB10_1X10
-+#define LYT808_TRIOS		3
-+#define LYT808_FW		"lyt808.bin"
-+#define LYT808_FW_MAGIC		"LYT808\0\1"
++#define LYT808_FW_MAGIC		"SONYCAM\2"
++#define LYT808_FW_HDR		24	/* magic, counts, width, height, fll, line_ps */
++
++struct lyt808_chip {
++	const char *name;
++	const char *fw;
++	u16 id;
++	u16 again_max;	/* base - base / gain at 16x */
++};
 +
 +/* in power-up order */
 +static const char * const lyt808_supplies[] = { "vio", "vana", "vana2", "vdig" };
@@ -102,7 +103,11 @@ index 000000000..32d4149cb
 +	struct regulator_bulk_data supplies[ARRAY_SIZE(lyt808_supplies)];
 +	struct v4l2_ctrl_handler ctrls;
 +	struct v4l2_ctrl *exposure;
++	const struct lyt808_chip *chip;
 +	s64 link_freq;
++	u64 pixel_rate;
++	/* from the firmware header */
++	u32 width, height, fll, line_ps;
 +};
 +
 +static inline struct lyt808 *to_lyt808(struct v4l2_subdev *sd)
@@ -155,26 +160,34 @@ index 000000000..32d4149cb
 +	size_t n;
 +	int ret;
 +
-+	ret = request_firmware(&fw, LYT808_FW, s->dev);
++	ret = request_firmware(&fw, s->chip->fw, s->dev);
 +	if (ret)
 +		return ret;
-+	if (fw->size < 12 || memcmp(fw->data, LYT808_FW_MAGIC, 8)) {
++	if (fw->size < LYT808_FW_HDR || memcmp(fw->data, LYT808_FW_MAGIC, 8)) {
 +		ret = -EINVAL;
 +		goto out;
 +	}
 +	n = get_unaligned_le16(fw->data + 8) + get_unaligned_le16(fw->data + 10);
-+	if (fw->size != 12 + 4 * n) {
++	if (fw->size != LYT808_FW_HDR + 4 * n) {
 +		ret = -EINVAL;
 +		goto out;
 +	}
-+	for (p = fw->data + 12; n--; p += 4) {
++	if (!s->width) {	/* probe: only read the geometry */
++		p = fw->data + 12;
++		s->width = get_unaligned_le16(p);
++		s->height = get_unaligned_le16(p + 2);
++		s->fll = get_unaligned_le32(p + 4);
++		s->line_ps = get_unaligned_le32(p + 8);
++		goto out;
++	}
++	for (p = fw->data + LYT808_FW_HDR; n--; p += 4) {
 +		cci_write(s->regmap, CCI_REG8(get_unaligned_le16(p)), p[2], &ret);
 +		if (p[3])
 +			msleep(p[3]);
 +	}
 +out:
 +	if (ret)
-+		dev_err(s->dev, "%s: %d\n", LYT808_FW, ret);
++		dev_err(s->dev, "%s: %d\n", s->chip->fw, ret);
 +	release_firmware(fw);
 +	return ret;
 +}
@@ -210,11 +223,11 @@ index 000000000..32d4149cb
 +	return 0;
 +}
 +
-+static void lyt808_fill_fmt(struct v4l2_mbus_framefmt *f)
++static void lyt808_fill_fmt(struct lyt808 *s, struct v4l2_mbus_framefmt *f)
 +{
 +	*f = (struct v4l2_mbus_framefmt) {
-+		.width = LYT808_WIDTH,
-+		.height = LYT808_HEIGHT,
++		.width = s->width,
++		.height = s->height,
 +		.code = LYT808_CODE,
 +		.field = V4L2_FIELD_NONE,
 +		.colorspace = V4L2_COLORSPACE_RAW,
@@ -227,7 +240,7 @@ index 000000000..32d4149cb
 +static int lyt808_init_state(struct v4l2_subdev *sd,
 +			     struct v4l2_subdev_state *state)
 +{
-+	lyt808_fill_fmt(v4l2_subdev_state_get_format(state, 0));
++	lyt808_fill_fmt(to_lyt808(sd), v4l2_subdev_state_get_format(state, 0));
 +	return 0;
 +}
 +
@@ -236,7 +249,7 @@ index 000000000..32d4149cb
 +			  struct v4l2_subdev_format *fmt)
 +{
 +	/* one mode only */
-+	lyt808_fill_fmt(&fmt->format);
++	lyt808_fill_fmt(to_lyt808(sd), &fmt->format);
 +	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
 +	return 0;
 +}
@@ -257,8 +270,8 @@ index 000000000..32d4149cb
 +{
 +	if (fse->index || fse->code != LYT808_CODE)
 +		return -EINVAL;
-+	fse->min_width = fse->max_width = LYT808_WIDTH;
-+	fse->min_height = fse->max_height = LYT808_HEIGHT;
++	fse->min_width = fse->max_width = to_lyt808(sd)->width;
++	fse->min_height = fse->max_height = to_lyt808(sd)->height;
 +	return 0;
 +}
 +
@@ -290,7 +303,7 @@ index 000000000..32d4149cb
 +	int ret = 0;
 +
 +	if (ctrl->id == V4L2_CID_VBLANK) {
-+		int max = LYT808_HEIGHT + ctrl->val - LYT808_EXPOSURE_MARGIN;
++		int max = s->height + ctrl->val - LYT808_EXPOSURE_MARGIN;
 +
 +		__v4l2_ctrl_modify_range(s->exposure, s->exposure->minimum, max,
 +					 1, min(s->exposure->default_value, (s64)max));
@@ -301,7 +314,7 @@ index 000000000..32d4149cb
 +
 +	switch (ctrl->id) {
 +	case V4L2_CID_VBLANK:
-+		cci_write(s->regmap, LYT808_REG_FLL, LYT808_HEIGHT + ctrl->val, &ret);
++		cci_write(s->regmap, LYT808_REG_FLL, s->height + ctrl->val, &ret);
 +		break;
 +	case V4L2_CID_EXPOSURE:
 +		cci_write(s->regmap, LYT808_REG_EXPOSURE, ctrl->val, &ret);
@@ -321,12 +334,14 @@ index 000000000..32d4149cb
 +	.s_ctrl = lyt808_set_ctrl,
 +};
 +
-+/* C-PHY: link_freq is half the symbol rate, 16 bits per 7 symbols */
 +static int lyt808_init_controls(struct lyt808 *s)
 +{
 +	const struct v4l2_ctrl_ops *ops = &lyt808_ctrl_ops;
 +	struct v4l2_ctrl_handler *h = &s->ctrls;
-+	u64 pixel_rate = div_u64(s->link_freq * 2 * LYT808_TRIOS * 16, 7 * 10);
++	u64 pixel_rate = s->pixel_rate;
++	/* the table's line time, in pixels at the bus pixel rate */
++	u32 hblank = div64_u64(pixel_rate * s->line_ps, 1000000000000ULL) - s->width;
++	u32 vblank = s->fll - s->height;
 +	struct v4l2_fwnode_device_properties props;
 +	struct v4l2_ctrl *c;
 +	int ret;
@@ -337,16 +352,14 @@ index 000000000..32d4149cb
 +		c->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 +	v4l2_ctrl_new_std(h, NULL, V4L2_CID_PIXEL_RATE, pixel_rate, pixel_rate, 1,
 +			  pixel_rate);
-+	c = v4l2_ctrl_new_std(h, NULL, V4L2_CID_HBLANK, LYT808_HBLANK, LYT808_HBLANK, 1,
-+			      LYT808_HBLANK);
++	c = v4l2_ctrl_new_std(h, NULL, V4L2_CID_HBLANK, hblank, hblank, 1, hblank);
 +	if (c)
 +		c->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-+	v4l2_ctrl_new_std(h, ops, V4L2_CID_VBLANK, LYT808_VBLANK_MIN,
-+			  0xffff - LYT808_HEIGHT, 1, LYT808_VBLANK_MIN);
++	v4l2_ctrl_new_std(h, ops, V4L2_CID_VBLANK, vblank, 0xffff - s->height, 1, vblank);
 +	s->exposure = v4l2_ctrl_new_std(h, ops, V4L2_CID_EXPOSURE, 8,
-+					LYT808_HEIGHT + LYT808_VBLANK_MIN - LYT808_EXPOSURE_MARGIN,
-+					1, 1000);
-+	v4l2_ctrl_new_std(h, ops, V4L2_CID_ANALOGUE_GAIN, 0, LYT808_AGAIN_MAX, 1, 0);
++					s->fll - LYT808_EXPOSURE_MARGIN, 1,
++					min(1000, s->fll - LYT808_EXPOSURE_MARGIN));
++	v4l2_ctrl_new_std(h, ops, V4L2_CID_ANALOGUE_GAIN, 0, s->chip->again_max, 1, 0);
 +	v4l2_ctrl_new_std(h, ops, V4L2_CID_DIGITAL_GAIN, 0x100, 0xfff, 1, 0x100);
 +
 +	ret = v4l2_fwnode_device_parse(s->dev, &props);
@@ -359,9 +372,14 @@ index 000000000..32d4149cb
 +	return 0;
 +}
 +
++/*
++ * C-PHY: link_freq is half the symbol rate, 16 bits per 7 symbols per trio.
++ * D-PHY: link_freq is half the bit rate per lane.
++ */
 +static int lyt808_parse_endpoint(struct lyt808 *s)
 +{
-+	struct v4l2_fwnode_endpoint ep = { .bus_type = V4L2_MBUS_CSI2_CPHY };
++	struct v4l2_fwnode_endpoint ep = { .bus_type = V4L2_MBUS_UNKNOWN };
++	u32 lanes;
 +	struct fwnode_handle *fw;
 +	int ret;
 +
@@ -371,11 +389,18 @@ index 000000000..32d4149cb
 +	ret = v4l2_fwnode_endpoint_alloc_parse(fw, &ep);
 +	fwnode_handle_put(fw);
 +	if (ret)
-+		return dev_err_probe(s->dev, ret, "endpoint is not C-PHY\n");
-+	if (ep.bus.mipi_csi2.num_data_lanes != LYT808_TRIOS || ep.nr_of_link_frequencies != 1)
-+		ret = dev_err_probe(s->dev, -EINVAL, "need 3 trios and one link frequency\n");
-+	else
++		return dev_err_probe(s->dev, ret, "bad endpoint\n");
++	lanes = ep.bus.mipi_csi2.num_data_lanes;
++	if ((ep.bus_type != V4L2_MBUS_CSI2_CPHY && ep.bus_type != V4L2_MBUS_CSI2_DPHY) ||
++	    !lanes || ep.nr_of_link_frequencies != 1) {
++		ret = dev_err_probe(s->dev, -EINVAL, "need CSI-2 lanes and one link frequency\n");
++	} else {
 +		s->link_freq = ep.link_frequencies[0];
++		s->pixel_rate = s->link_freq * 2 * lanes;
++		if (ep.bus_type == V4L2_MBUS_CSI2_CPHY)
++			s->pixel_rate = div_u64(s->pixel_rate * 16, 7);
++		s->pixel_rate = div_u64(s->pixel_rate, 10);
++	}
 +	v4l2_fwnode_endpoint_free(&ep);
 +	return ret;
 +}
@@ -391,6 +416,7 @@ index 000000000..32d4149cb
 +	if (!s)
 +		return -ENOMEM;
 +	s->dev = dev;
++	s->chip = device_get_match_data(dev);
 +
 +	s->regmap = devm_cci_regmap_init_i2c(client, 16);
 +	if (IS_ERR(s->regmap))
@@ -409,17 +435,30 @@ index 000000000..32d4149cb
 +	ret = lyt808_parse_endpoint(s);
 +	if (ret)
 +		return ret;
++	ret = lyt808_write_tables(s);	/* geometry only, sensor still off */
++	if (ret)
++		return dev_err_probe(dev, ret, "no %s\n", s->chip->fw);
 +
 +	v4l2_i2c_subdev_init(&s->sd, client, &lyt808_subdev_ops);
 +	s->sd.internal_ops = &lyt808_internal_ops;
 +
-+	ret = lyt808_power_on(dev);
-+	if (ret)
-+		return dev_err_probe(dev, ret, "power on\n");
-+	ret = cci_read(s->regmap, LYT808_REG_ID, &id, NULL);
-+	if (!ret && id != LYT808_ID)
++	/*
++	 * At boot a sensor sharing the CCI controller and vio may just have been
++	 * powered down; the first reads then time out.
++	 */
++	for (i = 0; i < 3; i++) {
++		ret = lyt808_power_on(dev);
++		if (ret)
++			return dev_err_probe(dev, ret, "power on\n");
++		ret = cci_read(s->regmap, LYT808_REG_ID, &id, NULL);
++		if (ret != -ETIMEDOUT || i == 2)
++			break;	/* still powered: switched off below */
++		lyt808_power_off(dev);
++		msleep(100);
++	}
++	if (!ret && id != s->chip->id)
 +		ret = dev_err_probe(dev, -ENODEV, "chip id 0x%04llx, expected 0x%04x\n",
-+				    id, LYT808_ID);
++				    id, s->chip->id);
 +	lyt808_power_off(dev);
 +	if (ret)
 +		return dev_err_probe(dev, ret, "no answer on the bus\n");
@@ -444,7 +483,8 @@ index 000000000..32d4149cb
 +	if (ret)
 +		goto disable_pm;
 +
-+	dev_info(dev, "LYT-808 (id 0x%04llx), C-PHY link %lld Hz\n", id, s->link_freq);
++	dev_info(dev, "%s %ux%u, link %lld Hz\n", s->chip->name, s->width, s->height,
++		 s->link_freq);
 +	return 0;
 +
 +disable_pm:
@@ -474,8 +514,14 @@ index 000000000..32d4149cb
 +
 +static DEFINE_RUNTIME_DEV_PM_OPS(lyt808_pm_ops, lyt808_power_off, lyt808_power_on, NULL);
 +
++static const struct lyt808_chip lyt808_chip = { "LYT-808", "lyt808.bin", 0x9186, 15360 };
++static const struct lyt808_chip imx581_chip = { "IMX581", "imx581.bin", 0x0581, 960 };
++static const struct lyt808_chip imx615_chip = { "IMX615", "imx615.bin", 0x0615, 960 };
++
 +static const struct of_device_id lyt808_of_match[] = {
-+	{ .compatible = "sony,lyt808" },
++	{ .compatible = "sony,lyt808", .data = &lyt808_chip },
++	{ .compatible = "sony,imx581", .data = &imx581_chip },
++	{ .compatible = "sony,imx615", .data = &imx615_chip },
 +	{ }
 +};
 +MODULE_DEVICE_TABLE(of, lyt808_of_match);
@@ -491,6 +537,8 @@ index 000000000..32d4149cb
 +};
 +module_i2c_driver(lyt808_driver);
 +
-+MODULE_DESCRIPTION("Sony LYT-808 image sensor driver");
-+MODULE_FIRMWARE(LYT808_FW);
++MODULE_DESCRIPTION("Sony LYT-808 / IMX581 / IMX615 image sensor driver");
++MODULE_FIRMWARE("lyt808.bin");
++MODULE_FIRMWARE("imx581.bin");
++MODULE_FIRMWARE("imx615.bin");
 +MODULE_LICENSE("GPL");

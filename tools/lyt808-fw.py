@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
-"""Build the lyt808 driver's register file from your own phone's CamX sensor module.
+"""Build the lyt808 driver's register files from your own phone's CamX sensor modules.
 
-    lyt808-fw.py /odm/lib64/camera/com.qti.sensormodule.sunny_lyt808.bin \
-        /usr/lib/firmware/updates/lyt808.bin
+    lyt808-fw.py /odm/lib64/camera /usr/lib/firmware/updates
 
+Writes lyt808.bin (main), imx581.bin (ultra-wide) and imx615.bin (front).
 The tables are Sony/OnePlus data: they are read from the odm partition of the
 phone they run on and never go into this repository.
 
-Output: b"LYT808\\0\\1", u16 init count, u16 mode count, then
-(u16 addr, u8 value, u8 delay_ms) per write, little endian.
+Output: b"SONYCAM\\2", u16 init count, u16 mode count, u16 width, u16 height,
+u32 frame length lines, u32 line time in ps, then (u16 addr, u8 value,
+u8 delay_ms) per write, little endian.
 """
+import os
 import struct
 import sys
 
-MODE = (2048, 1152, 0x1570)  # width, height, line length: 4x4 binned 16:9
+# out name: (CamX module, (width, height, line length) of the mode we run)
+SENSORS = {
+    "lyt808": ("sunny_lyt808", (2048, 1152, 5488)),  # 4x4 binned 16:9, 240 fps
+    "imx581": ("qtech_imx581", (1920, 1080, 5376)),  # 4x4 binned 16:9, 240 fps
+    "imx615": ("qtech_imx615", (1920, 1080, 3768)),  # 2x2 binned 16:9, 120 fps
+}
 
 
 def load(path):
@@ -44,45 +51,70 @@ def is_rec(vs, o):
 
 
 def arrays(vs, sym):
+    rec = lambda o: is_rec(vs, o) and struct.unpack_from("<I", vs, o + 8)[0] in sym
     out, o = [], 0
     while o < len(vs) - 40:
-        if not is_rec(vs, o):
+        if not rec(o):
             o += 1  # records are not aligned
             continue
         regs = []
-        while is_rec(vs, o):
+        while rec(o):
             w = struct.unpack_from("<10I", vs, o)
-            if w[4] != 1:
-                sys.exit("only 8-bit register writes are handled")
             v, sz = sym[w[2]]
-            regs.append((w[0], struct.unpack_from("<I", vs, v)[0] & 0xff, min(w[8], 255)))
+            val = struct.unpack_from("<I", vs, v)[0]
+            n = w[4]  # data width: split wide writes into big-endian bytes
+            for k in range(n):
+                regs.append((w[0] + k, val >> 8 * (n - 1 - k) & 0xff, min(w[8], 255) if k == n - 1 else 0))
             o += 40
         out.append(regs)
     return out
 
 
+def frame_rate(vs, llp, fll):
+    """Resolution record: u32 llp, fll, 2 more, u32 output pixel clock, binning, f64 fps."""
+    key = struct.pack("<2I", llp, fll)
+    o = vs.find(key)
+    while o >= 0:
+        fps = struct.unpack_from("<d", vs, o + 0x1c)[0]
+        if 1 < fps < 1000:
+            return fps
+        o = vs.find(key, o + 1)
+    sys.exit("no resolution record for line length %d, %d lines" % (llp, fll))
+
+
+def build(module, mode_key, out):
+    vs, sym = load(module)
+    arrs = arrays(vs, sym)
+    init = max(arrs, key=len)
+    assert (0x0136, 0x13, 0) in init, "init table should set EXCK 19.2 MHz"
+
+    def regs(a):
+        r = {x: v for x, v, _ in a}
+        g = lambda x: r.get(x, 0) << 8 | r.get(x + 1, 0)
+        return g(0x034c), g(0x034e), g(0x0342), g(0x0340)
+
+    modes = [a for a in arrs if regs(a)[:3] == mode_key]
+    if len({tuple(m) for m in modes}) != 1:
+        sys.exit("%s: expected one %dx%d mode, found %d" % (module, *mode_key[:2], len(modes)))
+    mode = modes[0]
+    w, h, llp, fll = regs(mode)
+    line_ps = round(1e12 / (frame_rate(vs, llp, fll) * fll))
+
+    blob = b"SONYCAM\2" + struct.pack("<4H2I", len(init), len(mode), w, h, fll, line_ps)
+    for a, v, d in init + mode:
+        blob += struct.pack("<HBB", a, v, d)
+    open(out, "wb").write(blob)
+    print("%s: %dx%d, %d lines of %.3f us, %d init + %d mode writes"
+          % (out, w, h, fll, line_ps / 1e6, len(init), len(mode)))
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
-    arrs = arrays(*load(sys.argv[1]))
-    init = max(arrs, key=len)
-    assert init[0][:2] == (0x0136, 0x13), "init table should start with EXCK 19.2 MHz"
-
-    def key(regs):
-        r = {a: v for a, v, _ in regs}
-        g = lambda a: r.get(a, 0) << 8 | r.get(a + 1, 0)
-        return g(0x034c), g(0x034e), g(0x0342)
-
-    modes = [a for a in arrs if key(a) == MODE]
-    if len(modes) != 1:
-        sys.exit("expected one %dx%d mode, found %d" % (MODE[0], MODE[1], len(modes)))
-    mode = modes[0]
-
-    blob = b"LYT808\0\1" + struct.pack("<2H", len(init), len(mode))
-    for a, v, d in init + mode:
-        blob += struct.pack("<HBB", a, v, d)
-    open(sys.argv[2], "wb").write(blob)
-    print("%s: %d init + %d mode writes" % (sys.argv[2], len(init), len(mode)))
+    src, dst = sys.argv[1:]
+    for name, (module, mode) in SENSORS.items():
+        build(os.path.join(src, "com.qti.sensormodule.%s.bin" % module), mode,
+              os.path.join(dst, name + ".bin"))
 
 
 if __name__ == "__main__":

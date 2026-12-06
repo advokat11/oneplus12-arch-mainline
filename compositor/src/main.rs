@@ -98,6 +98,8 @@ const FLICK: f64 = 600.0; // logical px/s
 /// camera screen: preview below the bar, shutter centred under it (logical)
 const CAM_PREVIEW_H: f64 = ui::W * camera::PH as f64 / camera::PW as f64;
 const SHUTTER: (f64, f64, f64) = (ui::W / 2.0, ui::BAR + CAM_PREVIEW_H + (ui::H - ui::BAR - CAM_PREVIEW_H) / 2.0, 36.0);
+/// next-camera button, right of the shutter
+const SWITCH: (f64, f64, f64) = (ui::W - 70.0, SHUTTER.1, 26.0);
 
 struct Anim {
     from: f64,
@@ -195,6 +197,8 @@ struct State {
     cam: Option<(camera::Camera, smithay::reexports::calloop::RegistrationToken)>,
     cam_buf: MemoryRenderBuffer,
     shutter_buf: MemoryRenderBuffer,
+    switch_buf: MemoryRenderBuffer,
+    cam_idx: usize,
     cam_bg: Id,
 }
 
@@ -245,6 +249,8 @@ impl State {
             let s = SCALE as f64;
             let (cx, cy, r) = SHUTTER;
             elems.extend(tex(&mut self.renderer, ((cx - r) * s, (cy - r) * s), &self.shutter_buf, None));
+            let (cx, cy, r) = SWITCH;
+            elems.extend(tex(&mut self.renderer, ((cx - r) * s, (cy - r) * s), &self.switch_buf, None));
             let size = Size::from((ui::W as i32, CAM_PREVIEW_H.round() as i32));
             match MemoryRenderBufferRenderElement::from_buffer(&mut self.renderer, (0.0, ui::BAR * s), &self.cam_buf, None, None, Some(size), Kind::Unspecified) {
                 Ok(e) => elems.push(Elem::Mem(e)),
@@ -356,7 +362,7 @@ impl State {
         if self.cam.is_some() {
             return;
         }
-        match camera::start() {
+        match camera::start(self.cam_idx) {
             Ok((cam, rx)) => {
                 let token = self
                     .lh
@@ -389,6 +395,13 @@ impl State {
 
     fn camera_tap(&mut self, x: f64, y: f64) {
         let Some((cam, _)) = &self.cam else { return };
+        let (sx, sy, sr) = SWITCH;
+        if (x - sx).hypot(y - sy) < sr + 12.0 {
+            self.cam_idx = (self.cam_idx + 1) % camera::SENSORS.len();
+            self.close_camera();
+            self.open_camera();
+            return;
+        }
         let (cx, cy, r) = SHUTTER;
         let cmd = if (x - cx).hypot(y - cy) < r + 12.0 {
             let dir = format!("{}/Pictures", std::env::var("HOME").unwrap_or("/tmp".into()));
@@ -969,6 +982,8 @@ fn main() {
         cam: None,
         cam_buf: MemoryRenderBuffer::new(Fourcc::Abgr8888, (camera::PW, camera::PH), 1, Transform::Normal, None),
         shutter_buf: buffer(ui::rasterize(&ui::shutter_svg(), SHUTTER.2 * 2.0, SHUTTER.2 * 2.0, SCALE as f32), SCALE),
+        switch_buf: buffer(ui::rasterize(&ui::switch_svg(), SWITCH.2 * 2.0, SWITCH.2 * 2.0, SCALE as f32), SCALE),
+        cam_idx: 0,
         cam_bg: Id::new(),
         apps,
         windows: Vec::new(),

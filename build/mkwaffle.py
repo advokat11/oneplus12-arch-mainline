@@ -203,10 +203,101 @@ s += """
 	};
 };
 
-/* CSIPHY0/1 rails as on stock: L2I 0.88 V, L3I 1.2 V */
+/* Ultra-wide: Sony IMX581 on CCI0 master 0, as on stock cam-sensor1: MCLK2
+ * (gpio 102), reset gpio 14, CSIPHY2, C-PHY 3 trios. Stock rails: vana L4M
+ * 2.9 V, v_custom1 L6N 1.8 V, vdig L2M 1.1 V, vio L3N. */
+&vreg_l4m_2p8 {
+	/* 16 mV steps here: 2.896 V is the closest to stock 2.9 V */
+	regulator-min-microvolt = <2896000>;
+	regulator-max-microvolt = <2896000>;
+};
+
+&vreg_l6n_2p8 {
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <1800000>;
+};
+
+&vreg_l2m_1p056 {
+	regulator-min-microvolt = <1104000>;
+	regulator-max-microvolt = <1104000>;
+};
+
+&cci0_i2c0 {
+	camera@1a {
+		compatible = "sony,imx581";
+		reg = <0x1a>;
+		clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clock-rates = <19200000>;
+		pinctrl-0 = <&cam2_default>;
+		pinctrl-names = "default";
+		reset-gpios = <&tlmm 14 GPIO_ACTIVE_LOW>;
+		vio-supply = <&vreg_l3n_1p8>;
+		vana-supply = <&vreg_l4m_2p8>;
+		vana2-supply = <&vreg_l6n_2p8>;
+		vdig-supply = <&vreg_l2m_1p056>;
+		orientation = <1>; /* back */
+		rotation = <90>;
+
+		port {
+			imx581_ep: endpoint {
+				bus-type = <1>; /* MEDIA_BUS_TYPE_CSI2_CPHY */
+				data-lanes = <0 1 2>;
+				/* CamX: 1200 Msps per trio */
+				link-frequencies = /bits/ 64 <600000000>;
+				remote-endpoint = <&csiphy2_ep>;
+			};
+		};
+	};
+};
+
+/* Front: Sony IMX615 on QUP I2C9 (not CCI) at 1 MHz, as on stock: MCLK4
+ * (gpio 104), reset gpio 7, CSIPHY4, D-PHY 4 lanes. Stock rails: vana L4N
+ * 2.8 V, vdig L2N 1.1 V, vio L3N. */
+&vreg_l4n_1p8 {
+	regulator-min-microvolt = <2800000>;
+	regulator-max-microvolt = <2800000>;
+};
+
+&vreg_l2n_1p056 {
+	regulator-min-microvolt = <1104000>;
+	regulator-max-microvolt = <1104000>;
+};
+
+&i2c9 {
+	clock-frequency = <1000000>;
+
+	camera@10 {
+		compatible = "sony,imx615";
+		reg = <0x10>;
+		clocks = <&camcc CAM_CC_MCLK4_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK4_CLK>;
+		assigned-clock-rates = <19200000>;
+		pinctrl-0 = <&cam4_default>;
+		pinctrl-names = "default";
+		reset-gpios = <&tlmm 7 GPIO_ACTIVE_LOW>;
+		vio-supply = <&vreg_l3n_1p8>;
+		vana-supply = <&vreg_l4n_1p8>;
+		vdig-supply = <&vreg_l2n_1p056>;
+		orientation = <0>; /* front */
+		rotation = <270>;
+
+		port {
+			imx615_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				/* CamX: 889.6 Mbps per lane */
+				link-frequencies = /bits/ 64 <444800000>;
+			};
+		};
+	};
+};
+
+/* CSIPHY rails as on stock: L2I 0.88 V, L3I 1.2 V */
 &camss {
 	vdd-csiphy01-0p9-supply = <&vreg_l2i_0p88>;
 	vdd-csiphy01-1p2-supply = <&vreg_l3i_1p2>;
+	vdd-csiphy24-0p9-supply = <&vreg_l2i_0p88>;
+	vdd-csiphy24-1p2-supply = <&vreg_l3i_1p2>;
 	status = "okay";
 
 	ports {
@@ -215,6 +306,14 @@ s += """
 				bus-type = <1>; /* MEDIA_BUS_TYPE_CSI2_CPHY */
 				data-lanes = <0 1 2>;
 				remote-endpoint = <&lyt808_ep>;
+			};
+		};
+
+		port@2 {
+			csiphy2_ep: endpoint {
+				bus-type = <1>; /* MEDIA_BUS_TYPE_CSI2_CPHY */
+				data-lanes = <0 1 2>;
+				remote-endpoint = <&imx581_ep>;
 			};
 		};
 	};

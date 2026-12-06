@@ -24,7 +24,8 @@ Goal: an Omarchy-like Hyprland desktop on the phone.
 | Old phone shell (`shell/`, Rust + GTK4 on Hyprland 0.57) | works (cover, home, dock, control center, switcher, power menu, settings), being replaced |
 | Bluetooth (WCN7850 UART) | not yet (no reply from the chip) |
 | Main camera (Sony LYT-808, C-PHY 3 trios on CSIPHY1) | photos: 2048x1152 RAW10, exposure/gain controls, AK7316 focus, `tools/camshot.py` (no ISP, no OIS yet) |
-| Other cameras (IMX581 wide, OV64B40 tele, IMX615 front) | not yet |
+| Ultra-wide camera (Sony IMX581, C-PHY 3 trios on CSIPHY2) | raw frames 1920x1080, in the compositor camera |
+| Front (IMX615) and tele (OV64B40) cameras | not yet: the front camera's QUP I2C9 hangs the boot so far |
 | Audio, keys (gpio-keys EPERM), modem, sensors | not yet |
 
 ## Layout
@@ -35,7 +36,7 @@ kernel/   patches against v7.3-rc7 (git format-patch) and waffle_defconfig
             0002-sm8650-soc  SM8650 SoC patches from the same port (panel patches skipped)
             0003-waffle      OnePlus 12 DT (generated) + panel-oneplus-waffle driver
             0004-touch       synaptics_tcm_spi driver + S3910 node on SPI4
-            0005-camera-lyt808  lyt808 sensor driver (plain diff, git apply)
+            0005-camera-lyt808  lyt808 driver: LYT-808, IMX581, IMX615 (plain diff, git apply)
             0006-camss-cphy-sm8650  C-PHY for the SM8650 CSIPHY/CSID (plain diff, git apply)
 build/    mkwaffle.py   generates sm8650-oneplus-waffle.dts from caihong
           mkpanel.py    turns the lmdpdg-generated driver into panel-oneplus-waffle.c
@@ -50,7 +51,7 @@ rootfs/   chroot-setup.sh  Arch setup (users, SSH keys, USB gadget, networkd, re
 compositor/ glass: phone compositor in Rust on Smithay (DRM/GBM/GLES, libinput touch, resvg shell)
 shell/    glass-shell: older phone shell in Rust (GTK4 + gtk4-layer-shell), hyprland.lua, install.sh
 tools/    flash-slot-b.ps1, back-to-android.ps1, tn.ps1 (one-shot telnet client)
-          lyt808-fw.py  builds the camera's register file from your own odm partition
+          lyt808-fw.py  builds the cameras' register files from your own odm partition
           camshot.py    takes a photo: crude AE, contrast AF, PNG (numpy, v4l-utils)
 ```
 
@@ -94,7 +95,7 @@ status bar and shade as SVG (resvg) once, then only moves textures on the GPU.
 * Tap an icon: start the app, or bring back its window.
 * Swipe up from the bottom edge inside an app: home.
 * Camera icon (shown when `/dev/media0` exists): live preview of the main
-  camera at 30 fps with auto exposure, grey-world white balance and contrast
+  camera (the button right of the shutter switches to the ultra-wide) at 30 fps with auto exposure, grey-world white balance and contrast
   AF; tap the picture to refocus, the round button saves a PNG to
   `~/Pictures`, swipe up from the bottom edge to leave. The user needs the
   `video` group and v4l-utils (`media-ctl`, `v4l2-ctl`).
@@ -154,11 +155,12 @@ The main camera is a Sony LYT-808 on CCI0 (0x1a) wired to CSIPHY1 as MIPI
 C-PHY with 3 trios. Mainline CAMSS only did D-PHY; `0006` adds C-PHY for the
 SM8650 CSIPHY (v2.2.0 sequence and per-rate tables from Qualcomm's GPL
 camera-kernel) and sets the CSID PHY type. The sensor's register tables are
-Sony/OnePlus data, so the driver loads them from firmware file `lyt808.bin`,
+Sony/OnePlus data, so the driver loads them from firmware files (`lyt808.bin`,
+`imx581.bin`, `imx615.bin`: init table, one mode, its size and line time),
 which you build from your own phone's odm partition:
 
 ```sh
-python3 tools/lyt808-fw.py /odm/lib64/camera/com.qti.sensormodule.sunny_lyt808.bin     /usr/lib/firmware/updates/lyt808.bin
+python3 tools/lyt808-fw.py /odm/lib64/camera /usr/lib/firmware/updates
 media-ctl -l '"msm_csiphy1":1->"msm_csid0":0[1],"msm_csid0":1->"msm_vfe0_rdi0":0[1]'
 F="SRGGB10_1X10/2048x1152 field:none"
 media-ctl -V "\"lyt808 1-001a\":0[fmt:$F],\"msm_csiphy1\":0[fmt:$F],\"msm_csid0\":0[fmt:$F],\"msm_csid0\":1[fmt:$F],\"msm_vfe0_rdi0\":0[fmt:$F]"
@@ -176,6 +178,14 @@ sits on L5M, which the stock DT runs at 3.0 V.
 `tools/camshot.py out.png` sets the pipeline up at 30 fps, meters, sweeps
 focus over the centre of the frame and writes a half resolution PNG with
 grey-world white balance. No ISP, OIS (DW9828) or flash yet.
+
+The ultra-wide IMX581 sits on CCI0 master 0 (0x1a) and CSIPHY2, also C-PHY
+with 3 trios, and runs on the same driver (`sony,imx581`): 1920x1080 4x4
+binned at 240 fps (1142 lines), analogue gain code 1024 - 1024 / gain. Its
+vana rail L4M only has 16 mV steps above 2.6 V, so it runs at 2.896 V rather
+than the stock 2.9 V: an off-grid voltage fails the whole PMIC M regulator
+block, main camera included. The link frequencies come from the CamX
+resolution records (output pixel clock), not from the PLL registers.
 
 ## Notes and gotchas
 
