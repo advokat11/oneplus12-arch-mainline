@@ -28,7 +28,7 @@ Goal: an Omarchy-like Hyprland desktop on the phone.
 | Ultra-wide camera (Sony IMX581, C-PHY 3 trios on CSIPHY2) | raw frames 1920x1080, in glass-camera |
 | Front camera (Sony IMX615, D-PHY 4 lanes on CSIPHY4, QUP I2C9) | raw frames 1920x1080, in glass-camera (mirrored preview) |
 | Tele camera (OmniVision OV64B40, C-PHY 3 trios on CSIPHY0) | raw frames 1920x1080, in glass-camera (no focus motor yet) |
-| Modem (MPSS remoteproc, QRTR, IPA v5.5) | registers on LTE through ModemManager; calls, SMS and mobile data not tried yet |
+| Modem (MPSS remoteproc, QRTR, IPA v5.5) | registers on LTE through ModemManager (SIM slot 1); mobile data: no downlink yet; calls, SMS not tried |
 | Audio, keys (gpio-keys EPERM), sensors | not yet |
 
 ## Layout
@@ -249,11 +249,18 @@ and `tqftpserv` hands it the `modem_pr` MBN configs. ModemManager's qcom-soc
 plugin also wants the IPA net port (`rmnet_ipa0`), hence `CONFIG_QCOM_IPA=m`,
 `CONFIG_RMNET=m` and the `ipa` node with `ipa_fws.mdt`.
 
-With two SIMs the modem boots dual-SIM with the active card as the *secondary*
-subscription, while ModemManager only drives the primary one: it then waits
-for an unlock that never comes. `sim-primary` moves the active card to the
-primary session before ModemManager starts (every boot, since rmtfs is read
-only).
+ModemManager drives only the modem's primary subscription and does not cope
+with two powered cards (on enable it reads a "new" SIM and re-creates the
+modem). `sim-primary 1` (before ModemManager, every boot, since rmtfs is read
+only) powers the other slot off and puts the USIM of physical slot 1 into the
+primary session; change the slot in `sim-primary.service`.
+
+Mobile data does not work yet: the bearer connects (`qmapmux0.0`) and uplink
+reaches the modem, but no downlink packet arrives on `rmnet_ipa0`. The
+mainline IPA v5.5 endpoint table differs from this phone's downstream one
+(AP_LAN_RX, AP_MODEM_RX and MODEM_AP_RX one endpoint higher there); moving
+all three made the phone hard-reset once the modem started, so that is not
+the whole story.
 
 ```sh
 sh rootfs/modem/setup.sh           # on the phone, as root, once

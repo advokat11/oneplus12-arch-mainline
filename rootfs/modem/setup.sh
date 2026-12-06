@@ -19,5 +19,7 @@ done
 here=$(dirname "$(readlink -f "$0")")
 install -m755 "$here/sim-primary.sh" /usr/local/bin/sim-primary
 install -m644 "$here/sim-primary.service" /etc/systemd/system/
+# ModemManager creates rmnet links over netlink; the type does not autoload
+echo rmnet > /etc/modules-load.d/rmnet.conf
 # rmtfs.service runs "rmtfs -r -P -s": the modem's EFS partitions are read only
 systemctl enable rmtfs tqftpserv sim-primary ModemManager

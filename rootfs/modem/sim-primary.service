@@ -5,7 +5,8 @@ Before=ModemManager.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/sim-primary
+# physical SIM slot ModemManager should use
+ExecStart=/usr/local/bin/sim-primary 1
 TimeoutStartSec=60
 
 [Install]
