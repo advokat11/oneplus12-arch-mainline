@@ -48,6 +48,11 @@ sub1(r'"oneplus,pad2"', '"oneplus,waffle"')
 sub1(r"oplus,project-id = <[^>]*>;", "oplus,project-id = <22825 22877>;")
 sub1(r"oplus,hw-id = <[^>]*>;", "oplus,hw-id = <0x08 0x09 0x10 0x18 0x19 0x20 0x21 0x28>;")
 sub1(r'chassis-type = "tablet";', 'chassis-type = "handset";')
+# the phone has a modem (the Pad 2 does not); firmware is mdt-split on modem_a
+sub1(r'&remoteproc_mpss \{\n\tstatus = "disabled";\n\};',
+     '&remoteproc_mpss {\n\tfirmware-name = "qcom/sm8650/modem.mdt", "qcom/sm8650/modem_dtb.mdt";\n\tstatus = "okay";\n};\n\n'
+     '/* modem data path: ModemManager wants the IPA net port */\n'
+     '&ipa {\n\tfirmware-name = "qcom/sm8650/ipa_fws.mdt";\n\tstatus = "okay";\n};')
 # simplefb: bootloader splash, 1440x3168 ARGB8888
 sub1(r"width = <3000>;", "width = <1440>;")
 sub1(r"height = <2120>;", "height = <3168>;")

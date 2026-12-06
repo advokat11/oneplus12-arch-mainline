@@ -1,0 +1,12 @@
+[Unit]
+Description=Make the active SIM the modem's primary subscription
+After=rmtfs.service tqftpserv.service
+Before=ModemManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sim-primary
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

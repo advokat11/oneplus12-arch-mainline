@@ -28,7 +28,8 @@ Goal: an Omarchy-like Hyprland desktop on the phone.
 | Ultra-wide camera (Sony IMX581, C-PHY 3 trios on CSIPHY2) | raw frames 1920x1080, in glass-camera |
 | Front camera (Sony IMX615, D-PHY 4 lanes on CSIPHY4, QUP I2C9) | raw frames 1920x1080, in glass-camera (mirrored preview) |
 | Tele camera (OmniVision OV64B40, C-PHY 3 trios on CSIPHY0) | raw frames 1920x1080, in glass-camera (no focus motor yet) |
-| Audio, keys (gpio-keys EPERM), modem, sensors | not yet |
+| Modem (MPSS remoteproc, QRTR, IPA v5.5) | registers on LTE through ModemManager; calls, SMS and mobile data not tried yet |
+| Audio, keys (gpio-keys EPERM), sensors | not yet |
 
 ## Layout
 
@@ -50,6 +51,7 @@ build/    mkwaffle.py   generates sm8650-oneplus-waffle.dts from caihong
           f2fs_shrink.c online F2FS_IOC_RESIZE_FS, used to shrink userdata
 rootfs/   chroot-setup.sh  Arch setup (users, SSH keys, USB gadget, networkd, remoteprocs)
           enter-chroot.sh / fix-fw.sh  run from Android root while installing
+          modem/  setup.sh (firmware, rmtfs, tqftpserv, ModemManager), sim-primary
 compositor/ glass: phone compositor in Rust on Smithay (DRM/GBM/GLES, libinput touch, resvg shell)
 apps/     camera/  glass-camera: the camera app, a plain Wayland client (smithay-client-toolkit)
 shell/    glass-shell: older phone shell in Rust (GTK4 + gtk4-layer-shell), hyprland.lua, install.sh
@@ -236,6 +238,27 @@ are not driven yet.
 The second CCI and QUP I2C9 shift the I2C bus numbers: the subdevs are
 `lyt808 0-001a` (ultra-wide), `1-001a` (main), `2-0010` (tele) and `4-0010`
 (front).
+
+## Modem
+
+The MPSS remoteproc loads `modem.mdt` from the phone's own `modem_a`
+partition (the Pad 2 DT we start from has it disabled). The modem talks QMI
+over QRTR; `rmtfs` serves its EFS from modemst1/modemst2/fsg/fsc **read only**
+(`rmtfs -r`), so nothing is ever written to the IMEI/calibration partitions,
+and `tqftpserv` hands it the `modem_pr` MBN configs. ModemManager's qcom-soc
+plugin also wants the IPA net port (`rmnet_ipa0`), hence `CONFIG_QCOM_IPA=m`,
+`CONFIG_RMNET=m` and the `ipa` node with `ipa_fws.mdt`.
+
+With two SIMs the modem boots dual-SIM with the active card as the *secondary*
+subscription, while ModemManager only drives the primary one: it then waits
+for an unlock that never comes. `sim-primary` moves the active card to the
+primary session before ModemManager starts (every boot, since rmtfs is read
+only).
+
+```sh
+sh rootfs/modem/setup.sh           # on the phone, as root, once
+mmcli -m any -e                    # enable; then mmcli -m any shows registration
+```
 
 ## Notes and gotchas
 
